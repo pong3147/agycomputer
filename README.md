@@ -42,8 +42,8 @@ Built around the **Window2** architecture (`Windows.Graphics.Capture` + Windows 
 ## Quick Install (Antigravity Plugin)
 
 ```powershell
-git clone https://github.com/pong3147/antigravity-computer-use.git
-cd antigravity-computer-use
+git clone https://github.com/pong3147/agycomputer.git
+cd agycomputer
 .\install.ps1
 ```
 
@@ -63,7 +63,7 @@ dotnet build src/ComputerUseServer.csproj -c Release -o bin
 {
   "mcpServers": {
     "computer-use-desktop": {
-      "command": "C:/path/to/antigravity-computer-use/bin/ComputerUseServer.exe",
+      "command": "C:/path/to/agycomputer/bin/ComputerUseServer.exe",
       "args": ["--mcp"]
     }
   }
