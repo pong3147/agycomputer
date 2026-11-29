@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "computer-use-desktop": {
+      "command": "<PLUGIN_DIR>/bin/ComputerUseServer.exe",
+      "args": [
+        "--mcp"
+      ]
+    }
+  }
+}

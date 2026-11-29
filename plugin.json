@@ -1,0 +1,18 @@
+{
+  "name": "computer-use",
+  "displayName": "Computer Use v3 (Window2 + WGC + Game Assist + JS REPL)",
+  "version": "3.0.0",
+  "description": "Native Windows GUI, visual assistance, and game automation plugin for Antigravity with Windows.Graphics.Capture (WGC), UI Automation v3, zoomed region OCR, game scan-code/hold/3D-look inputs, persistent Node.js JS REPL (computer_js), and ego lite / Playwright CDP web routing.",
+  "author": {
+    "name": "pong3147",
+    "url": "https://github.com/pong3147"
+  },
+  "homepage": "https://github.com/pong3147/antigravity-computer-use",
+  "repository": "https://github.com/pong3147/antigravity-computer-use",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Describe what is currently on my screen in a concise screen-reader-friendly summary",
+    "Zoom into the game dialogue box and minimap, read them with OCR, and proceed to the next option",
+    "Inspect my open Windows apps and click a button using its accessibility element index"
+  ]
+}

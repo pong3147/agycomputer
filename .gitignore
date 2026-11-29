@@ -1,0 +1,18 @@
+# Build & runtime outputs
+bin/
+src/bin/
+src/obj/
+*.pdb
+*.user
+.vs/
+
+# Machine-local generated MCP config & sanitize files
+mcp_config.json
+.sanitize.local.md
+
+# Python cache & temp captures
+__pycache__/
+*.pyc
+*.pyo
+*.png
+!assets/*.png
