@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -10,6 +11,18 @@ public sealed class McpServer : IDisposable
 {
     private readonly ComputerUseService _svc;
     private readonly JsReplHost _repl;
+    private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private readonly SemaphoreSlim _toolLock = new(1, 1);
+    private readonly ConcurrentDictionary<string, CancellationTokenSource> _activeRequests = new();
+    private readonly object _inflightLock = new();
+    private readonly HashSet<Task> _inflightTasks = new();
+
+    private static readonly HashSet<string> SupportedProtocolVersions = new(StringComparer.Ordinal)
+    {
+        "2024-11-05",
+        "2025-03-26",
+        "2025-06-18"
+    };
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -101,17 +114,19 @@ public sealed class McpServer : IDisposable
                 "window_id": { "type": "integer", "description": "Target window id (recommended). Omit to inspect the current foreground window." },
                 "include_screenshot": { "type": "boolean", "default": true, "description": "Capture occluded-safe window screenshot (+ owned popups/menus) and return inline image + screenshotId (default: true)." },
                 "include_text": { "type": "boolean", "default": true, "description": "Capture UIA3 accessibility tree with sequential [element_index] ids (default: true). Set false for games/canvas to save latency." },
-                "include_ocr": { "type": "boolean", "default": false, "description": "Run built-in Korean/English Windows OCR on the screenshot." },
+                "include_ocr": { "type": "boolean", "default": false, "description": "Run built-in Korean/English Windows OCR on the lossless screenshot." },
                 "annotate": { "type": "boolean", "default": false, "description": "Overlay subtle numbered [idx] Set-of-Marks badges on interactive UIA elements." },
                 "prefer_wgc": { "type": "boolean", "default": true, "description": "Prefer Windows.Graphics.Capture (WGC) for DirectX/GPU/occluded windows before PrintWindow (default: true)." },
                 "max_elements": { "type": "integer", "default": 300 },
-                "max_width": { "type": "integer", "default": 1440 }
+                "max_width": { "type": "integer", "default": 1440 },
+                "format": { "type": "string", "enum": ["png", "jpeg"], "default": "png", "description": "Image encoding format ('png' or 'jpeg')." },
+                "quality": { "type": "integer", "default": 85, "description": "JPEG quality (30-100, default: 85) when format is 'jpeg'." }
               }
             }
           },
           {
             "name": "computer_inspect_region",
-            "description": "Crop a specific region of a window at FULL native physical resolution (via WGC/PrintWindow without stealing focus), upscale it (zoom), run built-in Korean/English Windows OCR, and return the sharp zoomed image inline with a clickable screenshot_id. Ideal for game minimaps, HP/MP HUD bars, dialogue boxes, item tooltips, or small dense UI text.",
+            "description": "Crop a specific region of a window at FULL native physical resolution (via WGC/PrintWindow without stealing focus), upscale it (zoom), run built-in Korean/English Windows OCR on the lossless crop, and return the sharp zoomed image inline with a clickable screenshot_id. Ideal for game minimaps, HP/MP HUD bars, dialogue boxes, item tooltips, or small dense UI text.",
             "inputSchema": {
               "type": "object",
               "properties": {
@@ -123,7 +138,9 @@ public sealed class McpServer : IDisposable
                 "height": { "type": "number", "description": "Custom region height." },
                 "zoom": { "type": "number", "default": 2.0, "description": "Upscale factor (0.5-4.0, default: 2.0) for crisp vision & OCR on small game/UI text." },
                 "include_ocr": { "type": "boolean", "default": true, "description": "Run Korean/English Windows OCR on the zoomed crop (default: true)." },
-                "prefer_wgc": { "type": "boolean", "default": true }
+                "prefer_wgc": { "type": "boolean", "default": true },
+                "format": { "type": "string", "enum": ["png", "jpeg"], "default": "png", "description": "Image encoding format ('png' or 'jpeg')." },
+                "quality": { "type": "integer", "default": 85, "description": "JPEG quality (30-100, default: 85) when format is 'jpeg'." }
               }
             }
           },
@@ -163,7 +180,7 @@ public sealed class McpServer : IDisposable
           },
           {
             "name": "computer_type",
-            "description": "Type literal text into the focused element of a window using Win32 SendInput KEYEVENTF_UNICODE (Korean/CJK/Unicode safe regardless of IME, never clobbers clipboard up to 250 chars; saves & restores clipboard for large blocks).",
+            "description": "Type literal text into the focused element of a window using Win32 SendInput KEYEVENTF_UNICODE (Korean/CJK/Unicode safe regardless of IME, never clobbers clipboard up to 250 chars; saves & restores all HGLOBAL clipboard formats for large blocks).",
             "inputSchema": {
               "type": "object",
               "properties": {
@@ -180,7 +197,7 @@ public sealed class McpServer : IDisposable
           },
           {
             "name": "computer_press_key",
-            "description": "Press a key or '+'-separated key chord via Win32 SendInput. Supports standard names ('ctrl+s', 'enter', 'esc', 'up', 'w') AND X11 keysyms ('Control_L+Shift_L+period', 'Return', 'KP_0'). Set scancode=true (and optional hold_ms=65) for DirectInput/RawInput games so 60fps game loops never miss taps.",
+            "description": "Press a key or '+'-separated key chord via Win32 SendInput. Supports standard names ('ctrl+s', 'ctrl++', 'enter', 'esc', 'up', 'w') AND X11 keysyms ('Control_L+Shift_L+period', 'Return', 'KP_0'). Set scancode=true (and optional hold_ms=65) for DirectInput/RawInput games so 60fps game loops never miss taps.",
             "inputSchema": {
               "type": "object",
               "properties": {
@@ -309,7 +326,7 @@ public sealed class McpServer : IDisposable
           },
           {
             "name": "computer_js",
-            "description": "Execute JavaScript in a persistent Node.js REPL session (ChatGPT node_repl / cua_repl pattern) with globalThis.sky bound directly to this native Windows UIA3/WGC/SendInput/Game/OCR engine, plus write(), emitImage(), and sleep(). State stored on globalThis persists across calls. Use for multi-step loops, conditional branching, app/window filtering, or batched act-and-verify workflows in one turn.",
+            "description": "Execute JavaScript in a hardened persistent Node.js REPL session (ChatGPT node_repl / cua_repl pattern) with globalThis.sky bound directly to this native Windows UIA3/WGC/SendInput/Game/OCR engine, plus write(), emitImage(), and sleep(). State stored on globalThis persists across calls. Use for multi-step loops, conditional branching, app/window filtering, or batched act-and-verify workflows in one turn.",
             "inputSchema": {
               "type": "object",
               "properties": {
@@ -337,7 +354,9 @@ public sealed class McpServer : IDisposable
                 "grid": { "type": "boolean", "default": false },
                 "cursor": { "type": "boolean", "default": true },
                 "max_width": { "type": "integer", "default": 1600 },
-                "output_path": { "type": "string" }
+                "output_path": { "type": "string" },
+                "format": { "type": "string", "enum": ["png", "jpeg"], "default": "png", "description": "Image encoding format ('png' or 'jpeg')." },
+                "quality": { "type": "integer", "default": 85, "description": "JPEG quality (30-100, default: 85) when format is 'jpeg'." }
               }
             }
           },
@@ -365,7 +384,7 @@ public sealed class McpServer : IDisposable
 
         var tools = BuildToolList();
         string? line;
-        while ((line = Console.In.ReadLine()) != null)
+        while ((line = await Console.In.ReadLineAsync().ConfigureAwait(false)) != null)
         {
             if (string.IsNullOrWhiteSpace(line)) continue;
             JsonNode? req;
@@ -378,55 +397,113 @@ public sealed class McpServer : IDisposable
 
             if (method == "initialize")
             {
-                WriteResponse(id, new JsonObject
+                string? clientProto = req["params"]?["protocolVersion"]?.GetValue<string>();
+                string negotiated = clientProto != null && SupportedProtocolVersions.Contains(clientProto)
+                    ? clientProto
+                    : "2024-11-05";
+
+                await WriteResponseAsync(id, new JsonObject
                 {
-                    ["protocolVersion"] = "2024-11-05",
-                    ["capabilities"] = new JsonObject { ["tools"] = new JsonObject() },
+                    ["protocolVersion"] = negotiated,
+                    ["capabilities"] = new JsonObject
+                    {
+                        ["tools"] = new JsonObject(),
+                        ["resources"] = new JsonObject(),
+                        ["prompts"] = new JsonObject()
+                    },
                     ["serverInfo"] = new JsonObject
                     {
                         ["name"] = "computer-use-desktop",
                         ["version"] = "3.0.0"
                     }
-                });
+                }).ConfigureAwait(false);
             }
             else if (method == "notifications/initialized")
             {
                 continue;
             }
+            else if (method == "notifications/cancelled")
+            {
+                var reqIdNode = req["params"]?["requestId"];
+                string? reqKey = NormalizeRequestIdKey(reqIdNode);
+                if (reqKey != null && _activeRequests.TryGetValue(reqKey, out var cts))
+                {
+                    try { cts.Cancel(); } catch { }
+                }
+            }
             else if (method == "ping")
             {
-                WriteResponse(id, new JsonObject());
+                await WriteResponseAsync(id, new JsonObject()).ConfigureAwait(false);
             }
             else if (method == "tools/list")
             {
-                WriteResponse(id, new JsonObject { ["tools"] = tools.DeepClone() });
+                await WriteResponseAsync(id, new JsonObject { ["tools"] = tools.DeepClone() }).ConfigureAwait(false);
+            }
+            else if (method == "resources/list")
+            {
+                await WriteResponseAsync(id, new JsonObject { ["resources"] = new JsonArray() }).ConfigureAwait(false);
+            }
+            else if (method == "prompts/list")
+            {
+                await WriteResponseAsync(id, new JsonObject { ["prompts"] = new JsonArray() }).ConfigureAwait(false);
             }
             else if (method == "tools/call")
             {
                 var p = req["params"]?.AsObject();
                 string toolName = p?["name"]?.GetValue<string>() ?? "";
                 var args = p?["arguments"]?.AsObject() ?? new JsonObject();
-                try
+                string reqKey = NormalizeRequestIdKey(id) ?? Guid.NewGuid().ToString("N");
+                var cts = new CancellationTokenSource();
+                _activeRequests[reqKey] = cts;
+
+                var task = Task.Run(async () =>
                 {
-                    var content = await DispatchToolAsync(toolName, args).ConfigureAwait(false);
-                    WriteResponse(id, new JsonObject
+                    bool lockHeld = false;
+                    try
                     {
-                        ["content"] = content,
-                        ["isError"] = false
-                    });
-                }
-                catch (Exception ex)
-                {
-                    var errText = JsonSerializer.Serialize(new { status = "error", message = ex.Message }, JsonOpts);
-                    WriteResponse(id, new JsonObject
-                    {
-                        ["content"] = new JsonArray
+                        await _toolLock.WaitAsync(cts.Token).ConfigureAwait(false);
+                        lockHeld = true;
+
+                        var (content, isError) = await DispatchToolAsync(toolName, args, cts.Token).ConfigureAwait(false);
+                        await WriteResponseAsync(id, new JsonObject
                         {
-                            new JsonObject { ["type"] = "text", ["text"] = errText }
-                        },
-                        ["isError"] = true
-                    });
-                }
+                            ["content"] = content,
+                            ["isError"] = isError
+                        }).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        var cancelText = JsonSerializer.Serialize(new { status = "cancelled", message = "Request cancelled." }, JsonOpts);
+                        await WriteResponseAsync(id, new JsonObject
+                        {
+                            ["content"] = new JsonArray
+                            {
+                                new JsonObject { ["type"] = "text", ["text"] = cancelText }
+                            },
+                            ["isError"] = true
+                        }).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        var errText = JsonSerializer.Serialize(new { status = "error", message = ex.Message }, JsonOpts);
+                        await WriteResponseAsync(id, new JsonObject
+                        {
+                            ["content"] = new JsonArray
+                            {
+                                new JsonObject { ["type"] = "text", ["text"] = errText }
+                            },
+                            ["isError"] = true
+                        }).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        if (lockHeld) _toolLock.Release();
+                        _activeRequests.TryRemove(reqKey, out _);
+                        cts.Dispose();
+                    }
+                });
+
+                TrackInflight(task);
             }
             else if (id != null)
             {
@@ -440,27 +517,72 @@ public sealed class McpServer : IDisposable
                         ["message"] = $"Method not found: {method}"
                     }
                 };
-                Console.Out.WriteLine(errObj.ToJsonString(RawNodeOpts));
-                Console.Out.Flush();
+                await WriteRawJsonAsync(errObj).ConfigureAwait(false);
             }
+        }
+
+        Task[] remaining;
+        lock (_inflightLock)
+        {
+            remaining = _inflightTasks.ToArray();
+        }
+        if (remaining.Length > 0)
+        {
+            await Task.WhenAll(remaining).ConfigureAwait(false);
         }
     }
 
-    private static void WriteResponse(JsonNode? id, JsonObject result)
+    private void TrackInflight(Task task)
+    {
+        lock (_inflightLock)
+        {
+            _inflightTasks.Add(task);
+        }
+        _ = task.ContinueWith(t =>
+        {
+            lock (_inflightLock)
+            {
+                _inflightTasks.Remove(t);
+            }
+        }, TaskScheduler.Default);
+    }
+
+    private static string? NormalizeRequestIdKey(JsonNode? idNode)
+    {
+        if (idNode == null) return null;
+        return idNode.ToJsonString(RawNodeOpts);
+    }
+
+    private async Task WriteResponseAsync(JsonNode? id, JsonObject result)
     {
         var resp = new JsonObject
         {
             ["jsonrpc"] = "2.0",
-            ["id"] = id,
+            ["id"] = id?.DeepClone(),
             ["result"] = result
         };
-        Console.Out.WriteLine(resp.ToJsonString(RawNodeOpts));
-        Console.Out.Flush();
+        await WriteRawJsonAsync(resp).ConfigureAwait(false);
     }
 
-    private async Task<JsonArray> DispatchToolAsync(string name, JsonObject args)
+    private async Task WriteRawJsonAsync(JsonObject obj)
+    {
+        string json = obj.ToJsonString(RawNodeOpts);
+        await _writeLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await Console.Out.WriteLineAsync(json).ConfigureAwait(false);
+            await Console.Out.FlushAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    private async Task<(JsonArray Content, bool IsError)> DispatchToolAsync(string name, JsonObject args, CancellationToken ct)
     {
         var content = new JsonArray();
+        bool isError = false;
 
         switch (name)
         {
@@ -489,7 +611,8 @@ public sealed class McpServer : IDisposable
                 int? pid = GetNullableInt(args, "pid");
                 bool includeMinimized = GetBool(args, "include_minimized", true);
                 var wins = _svc.Windows.ListWindows(query, pid, includeMinimized);
-                AddText(content, new { status = "ok", count = wins.Count, windows = wins });
+                var curtain = _svc.Windows.DetectScreenCurtain();
+                AddText(content, new { status = "ok", count = wins.Count, windows = wins, screenCurtain = curtain });
                 break;
             }
 
@@ -519,8 +642,11 @@ public sealed class McpServer : IDisposable
                 bool preferWgc = GetBool(args, "prefer_wgc", true);
                 int maxEl = GetInt(args, "max_elements", 300);
                 int maxW = GetInt(args, "max_width", 1440);
+                string format = GetString(args, "format") ?? "png";
+                int quality = GetInt(args, "quality", 85);
                 var state = await _svc.GetWindowStateAsync(
-                    winId, incShot, incText, incOcr, annotate, maxEl, maxW, includePopups: true, preferWgc: preferWgc).ConfigureAwait(false);
+                    winId, incShot, incText, incOcr, annotate, maxEl, maxW,
+                    includePopups: true, preferWgc: preferWgc, format: format, quality: quality, ct: ct).ConfigureAwait(false);
                 AddText(content, state);
                 AppendScreenshotImages(content, state.Screenshots);
                 break;
@@ -537,8 +663,11 @@ public sealed class McpServer : IDisposable
                 double zoom = GetNullableDouble(args, "zoom") ?? 2.0;
                 bool incOcr = GetBool(args, "include_ocr", true);
                 bool preferWgc = GetBool(args, "prefer_wgc", true);
+                string format = GetString(args, "format") ?? "png";
+                int quality = GetInt(args, "quality", 85);
 
-                var res = await _svc.InspectRegionAsync(winId, region, x, y, w, h, zoom, incOcr, preferWgc).ConfigureAwait(false);
+                var res = await _svc.InspectRegionAsync(
+                    winId, region, x, y, w, h, zoom, incOcr, preferWgc, format, quality, ct).ConfigureAwait(false);
                 AddText(content, res);
                 if (res.Screenshot?.ImageBytes != null)
                 {
@@ -565,7 +694,7 @@ public sealed class McpServer : IDisposable
                 string refresh = GetString(args, "refresh") ?? "none";
                 int settleMs = GetInt(args, "settle_ms", 180);
 
-                var res = await _svc.ClickAsync(winId, elIdx, x, y, ssId, button, clicks, mods, refresh, settleMs).ConfigureAwait(false);
+                var res = await _svc.ClickAsync(winId, elIdx, x, y, ssId, button, clicks, mods, refresh, settleMs, ct).ConfigureAwait(false);
                 AddText(content, res);
                 if (res.RefreshedState != null)
                     AppendScreenshotImages(content, res.RefreshedState.Screenshots);
@@ -580,7 +709,7 @@ public sealed class McpServer : IDisposable
                 string refresh = GetString(args, "refresh") ?? "none";
                 int settleMs = GetInt(args, "settle_ms", 180);
 
-                var res = await _svc.SetValueAsync(winId, elIdx, val, refresh, settleMs).ConfigureAwait(false);
+                var res = await _svc.SetValueAsync(winId, elIdx, val, refresh, settleMs, ct).ConfigureAwait(false);
                 AddText(content, res);
                 if (res.RefreshedState != null)
                     AppendScreenshotImages(content, res.RefreshedState.Screenshots);
@@ -597,7 +726,7 @@ public sealed class McpServer : IDisposable
                 string refresh = GetString(args, "refresh") ?? "none";
                 int settleMs = GetInt(args, "settle_ms", 180);
 
-                var res = await _svc.TypeTextAsync(winId, text, method, clearFirst, pressEnter, refresh, settleMs).ConfigureAwait(false);
+                var res = await _svc.TypeTextAsync(winId, text, method, clearFirst, pressEnter, refresh, settleMs, ct).ConfigureAwait(false);
                 AddText(content, res);
                 if (res.RefreshedState != null)
                     AppendScreenshotImages(content, res.RefreshedState.Screenshots);
@@ -615,7 +744,7 @@ public sealed class McpServer : IDisposable
                 string refresh = GetString(args, "refresh") ?? "none";
                 int settleMs = GetInt(args, "settle_ms", 180);
 
-                var res = await _svc.PressKeyAsync(winId, key, repeat, holdMs, scancode, intervalMs, refresh, settleMs).ConfigureAwait(false);
+                var res = await _svc.PressKeyAsync(winId, key, repeat, holdMs, scancode, intervalMs, refresh, settleMs, ct).ConfigureAwait(false);
                 AddText(content, res);
                 if (res.RefreshedState != null)
                     AppendScreenshotImages(content, res.RefreshedState.Screenshots);
@@ -631,7 +760,7 @@ public sealed class McpServer : IDisposable
                 string refresh = GetString(args, "refresh") ?? "none";
                 int settleMs = GetInt(args, "settle_ms", 150);
 
-                var res = await _svc.HoldKeyAsync(winId, key, durationMs, scancode, refresh, settleMs).ConfigureAwait(false);
+                var res = await _svc.HoldKeyAsync(winId, key, durationMs, scancode, refresh, settleMs, ct).ConfigureAwait(false);
                 AddText(content, res);
                 if (res.RefreshedState != null)
                     AppendScreenshotImages(content, res.RefreshedState.Screenshots);
@@ -648,7 +777,7 @@ public sealed class McpServer : IDisposable
                 string refresh = GetString(args, "refresh") ?? "none";
                 int settleMs = GetInt(args, "settle_ms", 150);
 
-                var res = await _svc.MouseRelativeAsync(winId, dx, dy, steps, durationMs, refresh, settleMs).ConfigureAwait(false);
+                var res = await _svc.MouseRelativeAsync(winId, dx, dy, steps, durationMs, refresh, settleMs, ct).ConfigureAwait(false);
                 AddText(content, res);
                 if (res.RefreshedState != null)
                     AppendScreenshotImages(content, res.RefreshedState.Screenshots);
@@ -666,7 +795,7 @@ public sealed class McpServer : IDisposable
                 string refresh = GetString(args, "refresh") ?? "none";
                 int settleMs = GetInt(args, "settle_ms", 180);
 
-                var res = await _svc.ScrollAsync(winId, x, y, sx, sy, ssId, refresh, settleMs).ConfigureAwait(false);
+                var res = await _svc.ScrollAsync(winId, x, y, sx, sy, ssId, refresh, settleMs, ct).ConfigureAwait(false);
                 AddText(content, res);
                 if (res.RefreshedState != null)
                     AppendScreenshotImages(content, res.RefreshedState.Screenshots);
@@ -686,7 +815,7 @@ public sealed class McpServer : IDisposable
                 string refresh = GetString(args, "refresh") ?? "none";
                 int settleMs = GetInt(args, "settle_ms", 180);
 
-                var res = await _svc.DragAsync(winId, fx, fy, tx, ty, ssId, button, durMs, refresh, settleMs).ConfigureAwait(false);
+                var res = await _svc.DragAsync(winId, fx, fy, tx, ty, ssId, button, durMs, refresh, settleMs, ct).ConfigureAwait(false);
                 AddText(content, res);
                 if (res.RefreshedState != null)
                     AppendScreenshotImages(content, res.RefreshedState.Screenshots);
@@ -701,7 +830,7 @@ public sealed class McpServer : IDisposable
                 string refresh = GetString(args, "refresh") ?? "none";
                 int settleMs = GetInt(args, "settle_ms", 180);
 
-                var res = await _svc.PerformSecondaryActionAsync(winId, elIdx, action, refresh, settleMs).ConfigureAwait(false);
+                var res = await _svc.PerformSecondaryActionAsync(winId, elIdx, action, refresh, settleMs, ct).ConfigureAwait(false);
                 AddText(content, res);
                 if (res.RefreshedState != null)
                     AppendScreenshotImages(content, res.RefreshedState.Screenshots);
@@ -716,7 +845,7 @@ public sealed class McpServer : IDisposable
                 string refresh = GetString(args, "refresh") ?? "screenshot";
                 int settleMs = GetInt(args, "settle_ms", 180);
 
-                var res = await _svc.ExecuteSequenceAsync(winId, steps, scancode, refresh, settleMs).ConfigureAwait(false);
+                var res = await _svc.ExecuteSequenceAsync(winId, steps, scancode, refresh, settleMs, ct).ConfigureAwait(false);
                 AddText(content, res);
                 if (res.RefreshedState != null)
                     AppendScreenshotImages(content, res.RefreshedState.Screenshots);
@@ -727,21 +856,28 @@ public sealed class McpServer : IDisposable
             {
                 string code = GetRequiredString(args, "code");
                 int timeoutMs = GetInt(args, "timeout_ms", 30000);
-                var evalRes = await _repl.EvalAsync(code, timeoutMs).ConfigureAwait(false);
+                var evalRes = await _repl.EvalAsync(code, timeoutMs, ct).ConfigureAwait(false);
                 if (!evalRes.Ok)
                 {
-                    throw new InvalidOperationException(
-                        (string.IsNullOrEmpty(evalRes.Output) ? "" : $"Output before error:\n{evalRes.Output}\n\n") +
-                        (evalRes.Error ?? "JS execution failed"));
+                    isError = true;
+                    AddText(content, new
+                    {
+                        status = "error",
+                        output = string.IsNullOrEmpty(evalRes.Output) ? null : evalRes.Output,
+                        message = evalRes.Error ?? "JS execution failed",
+                        emittedImages = evalRes.ImagePaths.Count
+                    });
                 }
-
-                AddText(content, new
+                else
                 {
-                    status = "ok",
-                    output = string.IsNullOrEmpty(evalRes.Output) ? null : evalRes.Output,
-                    value = evalRes.Value,
-                    emittedImages = evalRes.ImagePaths.Count
-                });
+                    AddText(content, new
+                    {
+                        status = "ok",
+                        output = string.IsNullOrEmpty(evalRes.Output) ? null : evalRes.Output,
+                        value = evalRes.Value,
+                        emittedImages = evalRes.ImagePaths.Count
+                    });
+                }
 
                 foreach (var imgPath in evalRes.ImagePaths)
                 {
@@ -777,10 +913,16 @@ public sealed class McpServer : IDisposable
                 bool cursor = GetBool(args, "cursor", true);
                 int maxW = GetInt(args, "max_width", 1600);
                 string? outPath = GetString(args, "output_path");
+                string format = GetString(args, "format") ?? "png";
+                int quality = GetInt(args, "quality", 85);
 
-                var shot = _svc.Capture.CaptureDesktop(_svc.State, monIdx, grid, cursor, maxW, outPath);
+                var shot = _svc.Capture.CaptureDesktop(_svc.State, monIdx, grid, cursor, maxW, outPath, format, quality);
                 var monitors = _svc.Capture.ListMonitors();
-                AddText(content, new { status = "ok", screenshot = shot, monitors });
+                var curtain = _svc.Windows.DetectScreenCurtain();
+                string? warning = curtain != null
+                    ? $"Sense Reader Screen Curtain ({curtain.Process}) is active, so full-desktop capture sees the black privacy curtain. Use computer_get_window_state to inspect individual windows privately without disabling Screen Curtain."
+                    : null;
+                AddText(content, new { status = "ok", screenshot = shot, monitors, screenCurtain = curtain, warning });
                 if (shot.ImageBytes != null)
                 {
                     content.Add(new JsonObject
@@ -798,7 +940,7 @@ public sealed class McpServer : IDisposable
                 int ms = GetInt(args, "ms", 500);
                 string? title = GetString(args, "wait_for_window_title");
                 int timeoutMs = GetInt(args, "timeout_ms", 5000);
-                var res = _svc.WaitFor(ms, title, timeoutMs);
+                var res = await _svc.WaitForAsync(ms, title, timeoutMs, ct).ConfigureAwait(false);
                 AddText(content, res);
                 break;
             }
@@ -807,7 +949,7 @@ public sealed class McpServer : IDisposable
                 throw new ArgumentException($"Unknown tool: {name}");
         }
 
-        return content;
+        return (content, isError);
     }
 
     private static void AddText(JsonArray content, object payload)
@@ -877,6 +1019,12 @@ public sealed class McpServer : IDisposable
 
     public void Dispose()
     {
+        foreach (var kv in _activeRequests)
+        {
+            try { kv.Value.Cancel(); } catch { }
+        }
         _repl.Dispose();
+        _toolLock.Dispose();
+        _writeLock.Dispose();
     }
 }

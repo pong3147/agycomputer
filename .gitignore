@@ -1,7 +1,10 @@
 # Build & runtime outputs
 bin/
+obj/
 src/bin/
 src/obj/
+tests/*/bin/
+tests/*/obj/
 *.pdb
 *.user
 .vs/

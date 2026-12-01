@@ -45,6 +45,7 @@ public sealed class ScreenshotInfo
     [JsonPropertyName("captureMethod")] public string CaptureMethod { get; set; } = "";
     [JsonPropertyName("isPopup")] public bool IsPopup { get; set; }
     [JsonIgnore] public byte[]? ImageBytes { get; set; }
+    [JsonIgnore] public byte[]? LosslessPngBytes { get; set; }
     [JsonIgnore] public string MimeType { get; set; } = "image/png";
 }
 
@@ -69,6 +70,18 @@ public sealed class OcrLineInfo
     [JsonPropertyName("height")] public int Height { get; set; }
 }
 
+public sealed class ScreenCurtainInfo
+{
+    [JsonPropertyName("active")] public bool Active { get; set; }
+    [JsonPropertyName("provider")] public string Provider { get; set; } = "";
+    [JsonPropertyName("process")] public string Process { get; set; } = "";
+    [JsonPropertyName("windowId")] public long WindowId { get; set; }
+    [JsonPropertyName("className")] public string ClassName { get; set; } = "";
+    [JsonPropertyName("blocksMouseClicks")] public bool BlocksMouseClicks { get; set; }
+    [JsonPropertyName("toggleShortcut")] public string ToggleShortcut { get; set; } = "";
+    [JsonPropertyName("statusShortcut")] public string? StatusShortcut { get; set; }
+}
+
 public sealed class WindowStateResult
 {
     [JsonPropertyName("status")] public string Status { get; set; } = "ok";
@@ -77,6 +90,7 @@ public sealed class WindowStateResult
     [JsonPropertyName("accessibility")] public AccessibilityInfo? Accessibility { get; set; }
     [JsonPropertyName("screenshots")] public List<ScreenshotInfo> Screenshots { get; set; } = new();
     [JsonPropertyName("ocr")] public List<OcrLineInfo>? Ocr { get; set; }
+    [JsonPropertyName("screenCurtain")] public ScreenCurtainInfo? ScreenCurtain { get; set; }
     [JsonPropertyName("warnings")] public List<string>? Warnings { get; set; }
 }
 

@@ -360,25 +360,120 @@ public sealed class WindowManager
         return GetWindow(windowId);
     }
 
-    public bool IsPointOnTargetWindow(long targetWindowId, int screenX, int screenY, out long actualWindowId, out string actualTitle)
+    public sealed class PointOcclusionInfo
     {
-        IntPtr targetHwnd = new(targetWindowId);
-        IntPtr hit = WindowFromPoint(new POINT { X = screenX, Y = screenY });
-        if (hit == IntPtr.Zero)
-        {
-            actualWindowId = 0;
-            actualTitle = "";
-            return false;
-        }
-        IntPtr root = GetAncestor(hit, GA_ROOT);
-        if (root == IntPtr.Zero) root = hit;
-        actualWindowId = root.ToInt64();
-        actualTitle = GetWindowTitle(root);
+        public bool IsTarget { get; set; }
+        public long ActualWindowId { get; set; }
+        public string ActualTitle { get; set; } = "";
+        public string ActualClassName { get; set; } = "";
+        public string ActualProcessName { get; set; } = "";
+        public bool IsClickThroughOverlay { get; set; }
+        public bool IsScreenCurtain { get; set; }
+        public ScreenCurtainInfo? ScreenCurtain { get; set; }
+    }
 
+    internal static bool IsClickThroughOverlayStyle(long exStyle, bool hasLayeredAttrs, uint layeredFlags, byte layeredAlpha)
+    {
+        if ((exStyle & WS_EX_LAYERED) == 0)
+            return false;
+        if ((exStyle & WS_EX_TRANSPARENT) != 0)
+            return true;
+        return hasLayeredAttrs && (layeredFlags & LWA_ALPHA) != 0 && layeredAlpha == 0;
+    }
+
+    internal static bool IsScreenCurtainCandidate(
+        string? exeFileName,
+        int width,
+        int height,
+        int monitorWidth,
+        int monitorHeight,
+        bool isClickThrough)
+    {
+        if (isClickThrough || monitorWidth <= 0 || monitorHeight <= 0)
+            return false;
+
+        if (string.IsNullOrWhiteSpace(exeFileName))
+            return false;
+
+        bool isSenseReader =
+            exeFileName.Equals("xvsrd.exe", StringComparison.OrdinalIgnoreCase) ||
+            exeFileName.Equals("xvsrdwow64.exe", StringComparison.OrdinalIgnoreCase);
+
+        if (!isSenseReader)
+            return false;
+
+        return width >= monitorWidth * 0.85 && height >= monitorHeight * 0.85;
+    }
+
+    public static bool IsClickThroughOverlay(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero || !IsWindow(hwnd))
+            return false;
+
+        long exStyle = GetWindowLongPtr(hwnd, GWL_EXSTYLE).ToInt64();
+        if ((exStyle & WS_EX_LAYERED) == 0)
+            return false;
+
+        bool hasAttrs = GetLayeredWindowAttributes(hwnd, out _, out byte alpha, out uint flags);
+        return IsClickThroughOverlayStyle(exStyle, hasAttrs, flags, alpha);
+    }
+
+    private static (int Width, int Height) GetPrimaryScreenSize()
+    {
+        int w = GetSystemMetrics(SM_CXSCREEN);
+        int h = GetSystemMetrics(SM_CYSCREEN);
+        if (w <= 0) w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        if (h <= 0) h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        return (w, h);
+    }
+
+    public ScreenCurtainInfo? DetectScreenCurtain()
+    {
+        var (monW, monH) = GetPrimaryScreenSize();
+        ScreenCurtainInfo? found = null;
+
+        EnumWindows((hwnd, _) =>
+        {
+            if (!IsWindowVisible(hwnd) || IsIconic(hwnd) || IsWindowCloaked(hwnd))
+                return true;
+
+            GetWindowThreadProcessId(hwnd, out uint pid);
+            var (exePath, _, _) = GetProcessMetadata((int)pid);
+            string exeName = string.IsNullOrEmpty(exePath) ? "" : Path.GetFileName(exePath);
+            if (!exeName.Equals("xvsrd.exe", StringComparison.OrdinalIgnoreCase) &&
+                !exeName.Equals("xvsrdwow64.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            var bounds = GetVisibleBounds(hwnd);
+            bool clickThrough = IsClickThroughOverlay(hwnd);
+            if (IsScreenCurtainCandidate(exeName, bounds.Width, bounds.Height, monW, monH, clickThrough))
+            {
+                found = new ScreenCurtainInfo
+                {
+                    Active = true,
+                    Provider = "SenseReader",
+                    Process = exeName,
+                    WindowId = hwnd.ToInt64(),
+                    ClassName = GetWindowClassName(hwnd),
+                    BlocksMouseClicks = true,
+                    ToggleShortcut = "Ctrl+Alt+\\",
+                    StatusShortcut = "Insert+A"
+                };
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+
+        return found;
+    }
+
+    private bool IsMatchForTarget(IntPtr root, IntPtr targetHwnd)
+    {
         if (root == targetHwnd) return true;
         if (NativeMethods.GetWindow(root, GW_OWNER) == targetHwnd) return true;
 
-        // Also allow same-process transient popup / menu owned by same PID
         GetWindowThreadProcessId(targetHwnd, out uint targetPid);
         GetWindowThreadProcessId(root, out uint hitPid);
         if (targetPid != 0 && targetPid == hitPid)
@@ -388,6 +483,114 @@ public sealed class WindowManager
                 return true;
         }
         return false;
+    }
+
+    public PointOcclusionInfo InspectPointOcclusion(long targetWindowId, int screenX, int screenY)
+    {
+        IntPtr targetHwnd = new(targetWindowId);
+        IntPtr hit = WindowFromPoint(new POINT { X = screenX, Y = screenY });
+        if (hit == IntPtr.Zero)
+        {
+            return new PointOcclusionInfo { IsTarget = false };
+        }
+
+        IntPtr root = GetAncestor(hit, GA_ROOT);
+        if (root == IntPtr.Zero) root = hit;
+
+        if (IsMatchForTarget(root, targetHwnd))
+        {
+            return new PointOcclusionInfo
+            {
+                IsTarget = true,
+                ActualWindowId = root.ToInt64(),
+                ActualTitle = GetWindowTitle(root),
+                ActualClassName = GetWindowClassName(root)
+            };
+        }
+
+        // If WindowFromPoint landed on a click-through overlay (WS_EX_LAYERED + WS_EX_TRANSPARENT or alpha=0),
+        // walk top-level windows in Z-order to find the topmost window that actually receives clicks at (screenX, screenY).
+        if (IsClickThroughOverlay(root))
+        {
+            IntPtr resolved = IntPtr.Zero;
+            EnumWindows((hwnd, _) =>
+            {
+                if (!IsWindowVisible(hwnd) || IsIconic(hwnd) || IsWindowCloaked(hwnd))
+                    return true;
+                string cls = GetWindowClassName(hwnd);
+                if (IgnoredShellClasses.Contains(cls))
+                    return true;
+                if (IsClickThroughOverlay(hwnd))
+                    return true;
+
+                var b = GetVisibleBounds(hwnd);
+                if (screenX >= b.Left && screenX < b.Right && screenY >= b.Top && screenY < b.Bottom)
+                {
+                    resolved = hwnd;
+                    return false;
+                }
+                return true;
+            }, IntPtr.Zero);
+
+            if (resolved != IntPtr.Zero)
+            {
+                root = resolved;
+                if (IsMatchForTarget(root, targetHwnd))
+                {
+                    return new PointOcclusionInfo
+                    {
+                        IsTarget = true,
+                        ActualWindowId = root.ToInt64(),
+                        ActualTitle = GetWindowTitle(root),
+                        ActualClassName = GetWindowClassName(root)
+                    };
+                }
+            }
+        }
+
+        string actualTitle = GetWindowTitle(root);
+        string actualClass = GetWindowClassName(root);
+        GetWindowThreadProcessId(root, out uint actualPid);
+        var (exePath, _, _) = GetProcessMetadata((int)actualPid);
+        string exeName = string.IsNullOrEmpty(exePath) ? "" : Path.GetFileName(exePath);
+        bool clickThrough = IsClickThroughOverlay(root);
+        var bounds = GetVisibleBounds(root);
+        var (monW, monH) = GetPrimaryScreenSize();
+        bool isCurtain = IsScreenCurtainCandidate(exeName, bounds.Width, bounds.Height, monW, monH, clickThrough);
+
+        ScreenCurtainInfo? curtainInfo = isCurtain
+            ? new ScreenCurtainInfo
+            {
+                Active = true,
+                Provider = "SenseReader",
+                Process = exeName,
+                WindowId = root.ToInt64(),
+                ClassName = actualClass,
+                BlocksMouseClicks = true,
+                ToggleShortcut = "Ctrl+Alt+\\",
+                StatusShortcut = "Insert+A"
+            }
+            : null;
+
+        return new PointOcclusionInfo
+        {
+            IsTarget = false,
+            ActualWindowId = root.ToInt64(),
+            ActualTitle = actualTitle,
+            ActualClassName = actualClass,
+            ActualProcessName = exeName,
+            IsClickThroughOverlay = clickThrough,
+            IsScreenCurtain = isCurtain,
+            ScreenCurtain = curtainInfo
+        };
+    }
+
+    public bool IsPointOnTargetWindow(long targetWindowId, int screenX, int screenY, out long actualWindowId, out string actualTitle)
+    {
+        var info = InspectPointOcclusion(targetWindowId, screenX, screenY);
+        actualWindowId = info.ActualWindowId;
+        actualTitle = info.ActualTitle;
+        return info.IsTarget;
     }
 
     public List<AppInfo> ListApps(string? query = null, bool includeInstalled = true)

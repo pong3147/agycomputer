@@ -25,6 +25,10 @@ public sealed class JsReplHost : IDisposable
     private readonly ComputerUseService _svc;
     private readonly string _workerPath;
     private readonly SemaphoreSlim _evalLock = new(1, 1);
+    private readonly object _stderrLock = new();
+    private readonly Queue<string> _stderrTail = new();
+    private const int MaxStderrTailLines = 100;
+
     private Process? _proc;
     private StreamWriter? _stdin;
     private StreamReader? _stdout;
@@ -37,21 +41,82 @@ public sealed class JsReplHost : IDisposable
         WriteIndented = false
     };
 
-    public JsReplHost(ComputerUseService svc)
+    public JsReplHost(ComputerUseService svc) : this(svc, null)
     {
-        _svc = svc;
-        string exeDir = AppContext.BaseDirectory;
-        string candidate1 = Path.GetFullPath(Path.Combine(exeDir, "..", "repl", "worker.mjs"));
-        string candidate2 = Path.GetFullPath(Path.Combine(exeDir, "repl", "worker.mjs"));
-        _workerPath = File.Exists(candidate1) ? candidate1 : candidate2;
     }
 
-    private void EnsureStarted()
+    internal JsReplHost(ComputerUseService svc, string? workerPathOverride)
+    {
+        _svc = svc;
+        if (!string.IsNullOrWhiteSpace(workerPathOverride))
+        {
+            _workerPath = Path.GetFullPath(workerPathOverride);
+        }
+        else
+        {
+            string exeDir = AppContext.BaseDirectory;
+            string candidate1 = Path.GetFullPath(Path.Combine(exeDir, "..", "repl", "worker.mjs"));
+            string candidate2 = Path.GetFullPath(Path.Combine(exeDir, "repl", "worker.mjs"));
+            if (File.Exists(candidate1))
+            {
+                _workerPath = candidate1;
+            }
+            else if (File.Exists(candidate2))
+            {
+                _workerPath = candidate2;
+            }
+            else
+            {
+                string? found = null;
+                var dir = new DirectoryInfo(exeDir);
+                for (int i = 0; i < 6 && dir != null; i++, dir = dir.Parent)
+                {
+                    string probe = Path.Combine(dir.FullName, "repl", "worker.mjs");
+                    if (File.Exists(probe))
+                    {
+                        found = probe;
+                        break;
+                    }
+                }
+                _workerPath = found ?? candidate1;
+            }
+        }
+    }
+
+    private void AppendStderrLine(string line)
+    {
+        lock (_stderrLock)
+        {
+            _stderrTail.Enqueue(line);
+            while (_stderrTail.Count > MaxStderrTailLines)
+                _stderrTail.Dequeue();
+        }
+    }
+
+    private string GetStderrTail()
+    {
+        lock (_stderrLock)
+        {
+            return _stderrTail.Count == 0 ? "" : string.Join("\n", _stderrTail);
+        }
+    }
+
+    private void ClearStderrTail()
+    {
+        lock (_stderrLock)
+        {
+            _stderrTail.Clear();
+        }
+    }
+
+    private async Task EnsureStartedAsync(CancellationToken ct)
     {
         if (_proc != null && !_proc.HasExited) return;
 
         if (!File.Exists(_workerPath))
             throw new FileNotFoundException($"JS REPL worker script not found at '{_workerPath}'.");
+
+        ClearStderrTail();
 
         var psi = new ProcessStartInfo
         {
@@ -68,16 +133,36 @@ public sealed class JsReplHost : IDisposable
         };
 
         _proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start Node.js worker process.");
+        _proc.ErrorDataReceived += (_, e) =>
+        {
+            if (e.Data != null) AppendStderrLine(e.Data);
+        };
+        _proc.BeginErrorReadLine();
+
         _stdin = _proc.StandardInput;
         _stdout = _proc.StandardOutput;
 
-        // Wait for ready banner
-        string? readyLine = _stdout.ReadLine();
+        using var startTimeoutCts = new CancellationTokenSource(10000);
+        using var linkedStartCts = CancellationTokenSource.CreateLinkedTokenSource(startTimeoutCts.Token, ct);
+
+        string? readyLine;
+        try
+        {
+            readyLine = await _stdout.ReadLineAsync(linkedStartCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            string err = GetStderrTail();
+            Reset();
+            if (ct.IsCancellationRequested) throw;
+            throw new InvalidOperationException($"Node.js JS REPL timed out waiting for ready banner. {err}".Trim());
+        }
+
         if (readyLine == null)
         {
-            string err = _proc.StandardError.ReadToEnd();
+            string err = GetStderrTail();
             Reset();
-            throw new InvalidOperationException($"Node.js JS REPL failed to initialize: {err}");
+            throw new InvalidOperationException($"Node.js JS REPL failed to initialize: {err}".Trim());
         }
     }
 
@@ -93,14 +178,15 @@ public sealed class JsReplHost : IDisposable
         _proc = null;
         _stdin = null;
         _stdout = null;
+        ClearStderrTail();
     }
 
-    public async Task<JsEvalResult> EvalAsync(string code, int timeoutMs = 30000)
+    public async Task<JsEvalResult> EvalAsync(string code, int timeoutMs = 30000, CancellationToken ct = default)
     {
-        await _evalLock.WaitAsync().ConfigureAwait(false);
+        await _evalLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            EnsureStarted();
+            await EnsureStartedAsync(ct).ConfigureAwait(false);
             int evalId = Interlocked.Increment(ref _evalSeq);
             var outputs = new List<string>();
             var imagePaths = new List<string>();
@@ -112,16 +198,17 @@ public sealed class JsReplHost : IDisposable
                 ["code"] = code
             };
             await _stdin!.WriteLineAsync(evalPayload.ToJsonString(JsonOpts)).ConfigureAwait(false);
-            await _stdin.FlushAsync().ConfigureAwait(false);
+            await _stdin.FlushAsync(ct).ConfigureAwait(false);
 
-            using var cts = new CancellationTokenSource(Math.Clamp(timeoutMs, 1000, 120000));
+            using var timeoutCts = new CancellationTokenSource(Math.Clamp(timeoutMs, 1000, 120000));
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token, ct);
 
             while (true)
             {
                 string? line;
                 try
                 {
-                    line = await _stdout!.ReadLineAsync(cts.Token).ConfigureAwait(false);
+                    line = await _stdout!.ReadLineAsync(linkedCts.Token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -130,19 +217,22 @@ public sealed class JsReplHost : IDisposable
                     {
                         Ok = false,
                         Output = string.Join("\n", outputs),
-                        Error = $"JS cell timed out after {timeoutMs}ms. Worker was reset cleanly."
+                        ImagePaths = imagePaths,
+                        Error = ct.IsCancellationRequested
+                            ? "JS cell cancelled. Worker was reset cleanly."
+                            : $"JS cell timed out after {timeoutMs}ms. Worker was reset cleanly."
                     };
                 }
 
                 if (line == null)
                 {
-                    string stderr = "";
-                    try { stderr = _proc?.StandardError.ReadToEnd() ?? ""; } catch { }
+                    string stderr = GetStderrTail();
                     Reset();
                     return new JsEvalResult
                     {
                         Ok = false,
                         Output = string.Join("\n", outputs),
+                        ImagePaths = imagePaths,
                         Error = $"JS REPL worker exited unexpectedly. {stderr}".Trim()
                     };
                 }
@@ -169,7 +259,23 @@ public sealed class JsReplHost : IDisposable
                     int reqId = msg["reqId"]?.GetValue<int>() ?? 0;
                     string method = msg["method"]?.GetValue<string>() ?? "";
                     var rpcArgs = msg["args"]?.AsObject() ?? new JsonObject();
-                    await HandleRpcAsync(reqId, method, rpcArgs).ConfigureAwait(false);
+                    try
+                    {
+                        await HandleRpcAsync(reqId, method, rpcArgs, linkedCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        Reset();
+                        return new JsEvalResult
+                        {
+                            Ok = false,
+                            Output = string.Join("\n", outputs),
+                            ImagePaths = imagePaths,
+                            Error = ct.IsCancellationRequested
+                                ? "JS cell cancelled during RPC. Worker was reset cleanly."
+                                : $"JS cell timed out after {timeoutMs}ms during RPC '{method}'. Worker was reset cleanly."
+                        };
+                    }
                 }
                 else if (type == "eval_result")
                 {
@@ -191,12 +297,12 @@ public sealed class JsReplHost : IDisposable
         }
     }
 
-    private async Task HandleRpcAsync(int reqId, string method, JsonObject args)
+    private async Task HandleRpcAsync(int reqId, string method, JsonObject args, CancellationToken ct)
     {
         JsonObject reply;
         try
         {
-            object? result = await DispatchSkyRpcAsync(method, args).ConfigureAwait(false);
+            object? result = await DispatchSkyRpcAsync(method, args, ct).ConfigureAwait(false);
             string serialized = JsonSerializer.Serialize(result, JsonOpts);
             reply = new JsonObject
             {
@@ -205,6 +311,10 @@ public sealed class JsReplHost : IDisposable
                 ["ok"] = true,
                 ["result"] = JsonNode.Parse(serialized)
             };
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -218,10 +328,10 @@ public sealed class JsReplHost : IDisposable
         }
 
         await _stdin!.WriteLineAsync(reply.ToJsonString(JsonOpts)).ConfigureAwait(false);
-        await _stdin.FlushAsync().ConfigureAwait(false);
+        await _stdin.FlushAsync(ct).ConfigureAwait(false);
     }
 
-    private async Task<object?> DispatchSkyRpcAsync(string method, JsonObject args)
+    private async Task<object?> DispatchSkyRpcAsync(string method, JsonObject args, CancellationToken ct)
     {
         switch (method)
         {
@@ -254,7 +364,10 @@ public sealed class JsReplHost : IDisposable
                     maxElements: Int(args, "max_elements", 300),
                     maxWidth: Int(args, "max_width", 1440),
                     includePopups: Bool(args, "include_popups", true),
-                    preferWgc: Bool(args, "prefer_wgc", true)).ConfigureAwait(false);
+                    preferWgc: Bool(args, "prefer_wgc", true),
+                    format: Str(args, "format") ?? "png",
+                    quality: Int(args, "quality", 85),
+                    ct: ct).ConfigureAwait(false);
 
             case "inspect_region":
                 return await _svc.InspectRegionAsync(
@@ -266,7 +379,10 @@ public sealed class JsReplHost : IDisposable
                     height: NullDbl(args, "height"),
                     zoom: Dbl(args, "zoom", 2.0),
                     includeOcr: Bool(args, "include_ocr", true),
-                    preferWgc: Bool(args, "prefer_wgc", true)).ConfigureAwait(false);
+                    preferWgc: Bool(args, "prefer_wgc", true),
+                    format: Str(args, "format") ?? "png",
+                    quality: Int(args, "quality", 85),
+                    ct: ct).ConfigureAwait(false);
 
             case "click":
                 return await _svc.ClickAsync(
@@ -279,45 +395,46 @@ public sealed class JsReplHost : IDisposable
                     clickCount: Int(args, "click_count", Int(args, "clicks", 1)),
                     modifiers: StrList(args, "modifiers"),
                     refresh: Str(args, "refresh") ?? "none",
-                    settleMs: Int(args, "settle_ms", 180)).ConfigureAwait(false);
+                    settleMs: Int(args, "settle_ms", 180),
+                    ct: ct).ConfigureAwait(false);
 
             case "set_value":
                 return await _svc.SetValueAsync(
                     ReqLong(args, "window_id"), ReqInt(args, "element_index"), ReqStr(args, "value"),
-                    Str(args, "refresh") ?? "none", Int(args, "settle_ms", 180)).ConfigureAwait(false);
+                    Str(args, "refresh") ?? "none", Int(args, "settle_ms", 180), ct).ConfigureAwait(false);
 
             case "type_text":
                 return await _svc.TypeTextAsync(
                     NullLong(args, "window_id"), ReqStr(args, "text"),
                     Str(args, "method") ?? "auto", Bool(args, "clear_first", false),
                     Bool(args, "press_enter", false), Str(args, "refresh") ?? "none",
-                    Int(args, "settle_ms", 180)).ConfigureAwait(false);
+                    Int(args, "settle_ms", 180), ct).ConfigureAwait(false);
 
             case "press_key":
                 return await _svc.PressKeyAsync(
                     NullLong(args, "window_id"), Str(args, "key") ?? ReqStr(args, "keys"),
                     Int(args, "repeat", 1), Int(args, "hold_ms", 0), Bool(args, "scancode", false),
                     Int(args, "interval_ms", 45), Str(args, "refresh") ?? "none",
-                    Int(args, "settle_ms", 180)).ConfigureAwait(false);
+                    Int(args, "settle_ms", 180), ct).ConfigureAwait(false);
 
             case "hold_key":
                 return await _svc.HoldKeyAsync(
                     NullLong(args, "window_id"), ReqStr(args, "key"),
                     Int(args, "duration_ms", 500), Bool(args, "scancode", true),
-                    Str(args, "refresh") ?? "none", Int(args, "settle_ms", 150)).ConfigureAwait(false);
+                    Str(args, "refresh") ?? "none", Int(args, "settle_ms", 150), ct).ConfigureAwait(false);
 
             case "mouse_relative":
                 return await _svc.MouseRelativeAsync(
                     NullLong(args, "window_id"), Int(args, "dx", 0), Int(args, "dy", 0),
                     Int(args, "steps", 12), Int(args, "duration_ms", 180),
-                    Str(args, "refresh") ?? "none", Int(args, "settle_ms", 150)).ConfigureAwait(false);
+                    Str(args, "refresh") ?? "none", Int(args, "settle_ms", 150), ct).ConfigureAwait(false);
 
             case "scroll":
                 return await _svc.ScrollAsync(
                     NullLong(args, "window_id"), Dbl(args, "x", 0), Dbl(args, "y", 0),
                     Int(args, "scroll_x", 0), Int(args, "scroll_y", 0),
                     Str(args, "screenshot_id"), Str(args, "refresh") ?? "none",
-                    Int(args, "settle_ms", 180)).ConfigureAwait(false);
+                    Int(args, "settle_ms", 180), ct).ConfigureAwait(false);
 
             case "drag":
                 return await _svc.DragAsync(
@@ -325,19 +442,19 @@ public sealed class JsReplHost : IDisposable
                     Dbl(args, "to_x", 0), Dbl(args, "to_y", 0),
                     Str(args, "screenshot_id"), Str(args, "button") ?? "left",
                     Int(args, "duration_ms", 280), Str(args, "refresh") ?? "none",
-                    Int(args, "settle_ms", 180)).ConfigureAwait(false);
+                    Int(args, "settle_ms", 180), ct).ConfigureAwait(false);
 
             case "secondary_action":
                 return await _svc.PerformSecondaryActionAsync(
                     ReqLong(args, "window_id"), ReqInt(args, "element_index"), ReqStr(args, "action"),
-                    Str(args, "refresh") ?? "none", Int(args, "settle_ms", 180)).ConfigureAwait(false);
+                    Str(args, "refresh") ?? "none", Int(args, "settle_ms", 180), ct).ConfigureAwait(false);
 
             case "sequence":
             {
                 var steps = args["steps"]?.AsArray() ?? throw new ArgumentException("steps array required.");
                 return await _svc.ExecuteSequenceAsync(
                     NullLong(args, "window_id"), steps, Bool(args, "scancode", true),
-                    Str(args, "refresh") ?? "none", Int(args, "settle_ms", 180)).ConfigureAwait(false);
+                    Str(args, "refresh") ?? "none", Int(args, "settle_ms", 180), ct).ConfigureAwait(false);
             }
 
             case "screenshot":
@@ -346,12 +463,17 @@ public sealed class JsReplHost : IDisposable
                     screenshot = _svc.Capture.CaptureDesktop(
                         _svc.State, NullInt(args, "monitor_index"),
                         Bool(args, "grid", false), Bool(args, "cursor", true),
-                        Int(args, "max_width", 1600), Str(args, "output_path")),
+                        Int(args, "max_width", 1600), Str(args, "output_path"),
+                        Str(args, "format") ?? "png", Int(args, "quality", 85)),
                     monitors = _svc.Capture.ListMonitors()
                 };
 
             case "wait":
-                return _svc.WaitFor(Int(args, "ms", 500), Str(args, "wait_for_window_title"), Int(args, "timeout_ms", 5000));
+                return await _svc.WaitForAsync(
+                    Int(args, "ms", 500),
+                    Str(args, "wait_for_window_title"),
+                    Int(args, "timeout_ms", 5000),
+                    ct).ConfigureAwait(false);
 
             default:
                 throw new ArgumentException($"Unknown sky RPC method: {method}");

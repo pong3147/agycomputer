@@ -80,7 +80,9 @@ internal static class Program
                     maxElements: GetIntOpt(opts, "max-elements", 300),
                     maxWidth: GetIntOpt(opts, "max-width", 1440),
                     includePopups: true,
-                    preferWgc: !opts.ContainsKey("no-wgc")),
+                    preferWgc: !opts.ContainsKey("no-wgc"),
+                    format: GetOpt(opts, "format") ?? "png",
+                    quality: GetIntOpt(opts, "quality", 85)),
                 "inspect-region" => await svc.InspectRegionAsync(
                     windowId: GetNullableLongOpt(opts, "window-id"),
                     region: GetOpt(opts, "region"),
@@ -89,7 +91,9 @@ internal static class Program
                     width: GetNullableDoubleOpt(opts, "width"),
                     height: GetNullableDoubleOpt(opts, "height"),
                     zoom: GetNullableDoubleOpt(opts, "zoom") ?? 2.0,
-                    includeOcr: !opts.ContainsKey("no-ocr")),
+                    includeOcr: !opts.ContainsKey("no-ocr"),
+                    format: GetOpt(opts, "format") ?? "png",
+                    quality: GetIntOpt(opts, "quality", 85)),
                 "screenshot" => new
                 {
                     status = "ok",
@@ -99,7 +103,9 @@ internal static class Program
                         opts.ContainsKey("grid"),
                         !opts.ContainsKey("no-cursor"),
                         GetIntOpt(opts, "max-width", 1600),
-                        GetOpt(opts, "out")),
+                        GetOpt(opts, "out"),
+                        GetOpt(opts, "format") ?? "png",
+                        GetIntOpt(opts, "quality", 85)),
                     monitors = svc.Capture.ListMonitors()
                 },
                 "click" => await svc.ClickAsync(
@@ -147,7 +153,7 @@ internal static class Program
                     toY: GetDoubleOpt(opts, "to-y", "end-y"),
                     button: GetOpt(opts, "button") ?? "left",
                     durationMs: GetIntOpt(opts, "duration-ms", 280)),
-                "wait" => svc.WaitFor(
+                "wait" => await svc.WaitForAsync(
                     GetIntOpt(opts, "ms", 500),
                     GetOpt(opts, "title"),
                     GetIntOpt(opts, "timeout-ms", 5000)),
@@ -156,17 +162,7 @@ internal static class Program
                     status = "ok",
                     lines = await svc.Capture.RunWindowsOcrAsync(File.ReadAllBytes(RequireOpt(opts, "path")))
                 },
-                "self-test" => new
-                {
-                    status = "ok",
-                    version = "3.0.0",
-                    inputStructBytes = Marshal.SizeOf<INPUT>(),
-                    wgcSupported = svc.Capture.IsWgcSupported,
-                    desktopLocked = svc.Windows.IsDesktopLocked(),
-                    monitors = svc.Capture.ListMonitors(),
-                    openWindowCount = svc.Windows.ListWindows().Count,
-                    installedAppCount = svc.Windows.ListApps(includeInstalled: true).Count
-                },
+                "self-test" => await RunSelfTestAsync(svc, opts),
                 _ => throw new ArgumentException($"Unknown command: {cmd}")
             };
 
@@ -178,6 +174,52 @@ internal static class Program
             Console.Error.WriteLine(JsonSerializer.Serialize(new { status = "error", message = ex.Message }, PrettyJson));
             return 1;
         }
+    }
+
+    private static async Task<object> RunSelfTestAsync(ComputerUseService svc, Dictionary<string, string?> opts)
+    {
+        bool wgcReady = svc.Capture.TryWarmUpWgc(out string? wgcLastError);
+        var (ocrAvailable, ocrLanguage) = svc.Capture.ProbeWindowsOcr();
+        bool uiaAvailable = svc.Uia.ProbeAvailability();
+
+        bool? nodeReplAvailable = null;
+        string? nodeReplError = null;
+        if (!opts.ContainsKey("skip-repl"))
+        {
+            try
+            {
+                using var repl = new JsReplHost(svc);
+                var r = await repl.EvalAsync("return 1 + 1;", 8000).ConfigureAwait(false);
+                nodeReplAvailable = r.Ok && r.Value == "2";
+                if (nodeReplAvailable == false)
+                    nodeReplError = r.Error ?? $"Unexpected REPL value: '{r.Value}'";
+            }
+            catch (Exception ex)
+            {
+                nodeReplAvailable = false;
+                nodeReplError = ex.Message;
+            }
+        }
+
+        return new
+        {
+            status = "ok",
+            version = "3.0.0",
+            inputStructBytes = Marshal.SizeOf<INPUT>(),
+            wgcSupported = svc.Capture.IsWgcSupported,
+            wgcDeviceReady = wgcReady,
+            wgcLastError,
+            ocrAvailable,
+            ocrLanguage,
+            uiaAvailable,
+            nodeReplAvailable,
+            nodeReplError,
+            desktopLocked = svc.Windows.IsDesktopLocked(),
+            screenCurtain = svc.Windows.DetectScreenCurtain(),
+            monitors = svc.Capture.ListMonitors(),
+            openWindowCount = svc.Windows.ListWindows().Count,
+            installedAppCount = svc.Windows.ListApps(includeInstalled: true).Count
+        };
     }
 
     private static object HandleWindowsCli(ComputerUseService svc, Dictionary<string, string?> opts)

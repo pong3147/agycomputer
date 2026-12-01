@@ -123,6 +123,18 @@ public sealed class UiaEngine
         catch { }
     }
 
+    public bool ProbeAvailability()
+    {
+        try
+        {
+            return _uia.GetRootElement() != null;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private IUIAutomationCacheRequest CreateElementCacheRequest()
     {
         var req = _uia.CreateCacheRequest();
@@ -508,6 +520,67 @@ public sealed class UiaEngine
         catch { }
 
         try { cached.Element.SetFocus(); } catch { }
+        return false;
+    }
+
+    public bool TryActivateElementSemantically(CachedElement cached, out string outcome)
+    {
+        outcome = "";
+        if (cached.Element == null) return false;
+        var el = cached.Element;
+
+        try
+        {
+            if (el.GetCurrentPattern(UIA_InvokePatternId) is IUIAutomationInvokePattern inv)
+            {
+                inv.Invoke();
+                outcome = "invoked via InvokePattern";
+                return true;
+            }
+        }
+        catch { }
+
+        try
+        {
+            if (el.GetCurrentPattern(UIA_TogglePatternId) is IUIAutomationTogglePattern tog)
+            {
+                tog.Toggle();
+                outcome = $"toggled via TogglePattern (newState={tog.CurrentToggleState})";
+                return true;
+            }
+        }
+        catch { }
+
+        try
+        {
+            if (el.GetCurrentPattern(UIA_SelectionItemPatternId) is IUIAutomationSelectionItemPattern sel)
+            {
+                sel.Select();
+                outcome = "selected via SelectionItemPattern";
+                return true;
+            }
+        }
+        catch { }
+
+        try
+        {
+            if (el.GetCurrentPattern(UIA_ExpandCollapsePatternId) is IUIAutomationExpandCollapsePattern ec)
+            {
+                if (ec.CurrentExpandCollapseState == ExpandCollapseState.ExpandCollapseState_Expanded)
+                {
+                    ec.Collapse();
+                    outcome = "collapsed via ExpandCollapsePattern";
+                }
+                else
+                {
+                    ec.Expand();
+                    outcome = "expanded via ExpandCollapsePattern";
+                }
+                return true;
+            }
+        }
+        catch { }
+
         return false;
     }
 

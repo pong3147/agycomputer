@@ -6,6 +6,24 @@ namespace ComputerUseServer;
 public sealed class InputEngine
 {
     private static readonly int InputSize = Marshal.SizeOf<INPUT>();
+    private const long MaxClipboardFormatBackupBytes = 20L * 1024 * 1024;
+
+    // Non-HGLOBAL GDI/owner-display clipboard formats that cannot be safely copied via GlobalLock/GlobalSize.
+    private static readonly HashSet<uint> NonHGlobalClipboardFormats = new()
+    {
+        2,    // CF_BITMAP
+        3,    // CF_METAFILEPICT
+        4,    // CF_SYLK
+        9,    // CF_PALETTE
+        14,   // CF_ENHMETAFILE
+        0x80, // CF_OWNERDISPLAY
+        0x81, // CF_DSPTEXT
+        0x82, // CF_DSPBITMAP
+        0x83, // CF_DSPMETAFILEPICT
+        0x8E  // CF_DSPENHMETAFILE
+    };
+
+    internal Func<INPUT[], uint>? SendInputOverride { get; set; }
 
     // Extended virtual keys requiring KEYEVENTF_EXTENDEDKEY
     private static readonly HashSet<ushort> ExtendedKeys = new()
@@ -131,7 +149,7 @@ public sealed class InputEngine
             ["minus"] = (0xBD, false, false), ["-"] = (0xBD, false, false),
             ["underscore"] = (0xBD, false, true), ["_"] = (0xBD, false, true),
             ["equal"] = (0xBB, false, false), ["="] = (0xBB, false, false),
-            ["plus"] = (0xBB, false, true),
+            ["plus"] = (0xBB, false, true), ["+"] = (0xBB, false, true),
             ["bracketleft"] = (0xDB, false, false), ["["] = (0xDB, false, false),
             ["braceleft"] = (0xDB, false, true), ["{"] = (0xDB, false, true),
             ["backslash"] = (0xDC, false, false), ["\\"] = (0xDC, false, false),
@@ -154,6 +172,39 @@ public sealed class InputEngine
             KeyMap[$"f{f}"] = ((ushort)(0x70 + f - 1), false, false);
     }
 
+    private void SendInputsOrThrow(INPUT[] inputs, string action)
+    {
+        if (inputs.Length == 0) return;
+        uint sent = SendInputOverride != null
+            ? SendInputOverride(inputs)
+            : SendInput((uint)inputs.Length, inputs, InputSize);
+
+        if (sent == 0)
+        {
+            int err = Marshal.GetLastWin32Error();
+            throw new InvalidOperationException(
+                $"Win32 SendInput failed during {action} (err={err}). Input may be blocked by Windows UIPI (target window running elevated as Administrator) or a secure/locked desktop.");
+        }
+    }
+
+    private static void SleepCancellable(int ms, CancellationToken ct)
+    {
+        if (ms <= 0)
+        {
+            ct.ThrowIfCancellationRequested();
+            return;
+        }
+        if (ct.CanBeCanceled)
+        {
+            if (ct.WaitHandle.WaitOne(ms))
+                ct.ThrowIfCancellationRequested();
+        }
+        else
+        {
+            Thread.Sleep(ms);
+        }
+    }
+
     private static (int NormX, int NormY) ToVirtualDesktopAbsolute(int screenX, int screenY)
     {
         int vLeft = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -168,7 +219,6 @@ public sealed class InputEngine
 
     public void MoveMouse(int screenX, int screenY)
     {
-        SetCursorPos(screenX, screenY);
         var (nx, ny) = ToVirtualDesktopAbsolute(screenX, screenY);
         var inputs = new[]
         {
@@ -186,11 +236,12 @@ public sealed class InputEngine
                 }
             }
         };
-        SendInput(1, inputs, InputSize);
+        SendInputsOrThrow(inputs, "mouse_move");
     }
 
-    public void Click(int screenX, int screenY, string button = "left", int clickCount = 1, IReadOnlyList<string>? modifiers = null)
+    public void Click(int screenX, int screenY, string button = "left", int clickCount = 1, IReadOnlyList<string>? modifiers = null, CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
         var (downFlag, upFlag) = ResolveMouseButton(button);
         int count = Math.Clamp(clickCount, 1, 3);
 
@@ -210,11 +261,12 @@ public sealed class InputEngine
                 SendKeyEvent(vk, ext, keyUp: false);
 
             MoveMouse(screenX, screenY);
-            Thread.Sleep(25);
+            SleepCancellable(25, ct);
 
             var (nx, ny) = ToVirtualDesktopAbsolute(screenX, screenY);
             for (int i = 0; i < count; i++)
             {
+                ct.ThrowIfCancellationRequested();
                 var seq = new[]
                 {
                     new INPUT
@@ -244,46 +296,54 @@ public sealed class InputEngine
                         }
                     }
                 };
-                SendInput((uint)seq.Length, seq, InputSize);
-                if (i + 1 < count) Thread.Sleep(55);
+                SendInputsOrThrow(seq, "mouse_click");
+                if (i + 1 < count) SleepCancellable(55, ct);
             }
         }
         finally
         {
             for (int i = modKeys.Count - 1; i >= 0; i--)
-                SendKeyEvent(modKeys[i].Vk, modKeys[i].Ext, keyUp: true);
+            {
+                try { SendKeyEvent(modKeys[i].Vk, modKeys[i].Ext, keyUp: true); } catch { }
+            }
         }
     }
 
-    public void Drag(int fromX, int fromY, int toX, int toY, string button = "left", int durationMs = 280)
+    public void Drag(int fromX, int fromY, int toX, int toY, string button = "left", int durationMs = 280, CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
         var (downFlag, upFlag) = ResolveMouseButton(button);
         int dur = Math.Clamp(durationMs, 40, 5000);
         int steps = Math.Clamp(dur / 16, 6, 60);
 
         MoveMouse(fromX, fromY);
-        Thread.Sleep(30);
+        SleepCancellable(30, ct);
 
         var (fnx, fny) = ToVirtualDesktopAbsolute(fromX, fromY);
-        SendMouseEvent(fnx, fny, downFlag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK);
-        Thread.Sleep(35);
+        SendMouseEvent(fnx, fny, downFlag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, "mouse_drag_down");
 
         try
         {
+            SleepCancellable(35, ct);
             int sleepStep = Math.Max(5, dur / steps);
             for (int i = 1; i <= steps; i++)
             {
+                ct.ThrowIfCancellationRequested();
                 double t = i / (double)steps;
                 int cx = (int)Math.Round(fromX + (toX - fromX) * t);
                 int cy = (int)Math.Round(fromY + (toY - fromY) * t);
                 MoveMouse(cx, cy);
-                Thread.Sleep(sleepStep);
+                SleepCancellable(sleepStep, ct);
             }
         }
         finally
         {
-            var (tnx, tny) = ToVirtualDesktopAbsolute(toX, toY);
-            SendMouseEvent(tnx, tny, upFlag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK);
+            try
+            {
+                var (tnx, tny) = ToVirtualDesktopAbsolute(toX, toY);
+                SendMouseEvent(tnx, tny, upFlag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, "mouse_drag_up");
+            }
+            catch { }
         }
     }
 
@@ -311,14 +371,15 @@ public sealed class InputEngine
         }
     }
 
-    public string TypeText(string text, string method = "auto", bool clearFirst = false, bool pressEnter = false)
+    public string TypeText(string text, string method = "auto", bool clearFirst = false, bool pressEnter = false, CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
         if (clearFirst)
         {
-            PressKey("ctrl+a");
-            Thread.Sleep(40);
-            PressKey("backspace");
-            Thread.Sleep(40);
+            PressKey("ctrl+a", ct: ct);
+            SleepCancellable(40, ct);
+            PressKey("backspace", ct: ct);
+            SleepCancellable(40, ct);
         }
 
         string effectiveMethod = method.ToLowerInvariant() switch
@@ -330,23 +391,23 @@ public sealed class InputEngine
 
         if (effectiveMethod == "clipboard")
         {
-            TypeViaClipboardPreserve(text);
+            TypeViaClipboardPreserve(text, ct);
         }
         else
         {
-            TypeViaUnicodeSendInput(text);
+            TypeViaUnicodeSendInput(text, ct);
         }
 
         if (pressEnter)
         {
-            Thread.Sleep(35);
-            PressKey("enter");
+            SleepCancellable(35, ct);
+            PressKey("enter", ct: ct);
         }
 
         return effectiveMethod;
     }
 
-    private void TypeViaUnicodeSendInput(string text)
+    private void TypeViaUnicodeSendInput(string text, CancellationToken ct)
     {
         string normalized = text.Replace("\r\n", "\n").Replace("\r", "\n");
         var batch = new List<INPUT>(Math.Min(normalized.Length * 2, 128));
@@ -354,24 +415,25 @@ public sealed class InputEngine
         void Flush()
         {
             if (batch.Count == 0) return;
-            SendInput((uint)batch.Count, batch.ToArray(), InputSize);
+            SendInputsOrThrow(batch.ToArray(), "type_unicode");
             batch.Clear();
         }
 
         foreach (char ch in normalized)
         {
+            ct.ThrowIfCancellationRequested();
             if (ch == '\n')
             {
                 Flush();
-                PressKey("enter");
-                Thread.Sleep(15);
+                PressKey("enter", ct: ct);
+                SleepCancellable(15, ct);
                 continue;
             }
             if (ch == '\t')
             {
                 Flush();
-                PressKey("tab");
-                Thread.Sleep(15);
+                PressKey("tab", ct: ct);
+                SleepCancellable(15, ct);
                 continue;
             }
 
@@ -395,31 +457,32 @@ public sealed class InputEngine
             if (batch.Count >= 64)
             {
                 Flush();
-                Thread.Sleep(8);
+                SleepCancellable(8, ct);
             }
         }
         Flush();
     }
 
-    private void TypeViaClipboardPreserve(string text)
+    private void TypeViaClipboardPreserve(string text, CancellationToken ct)
     {
-        string? saved = TryGetClipboardText();
+        var savedFormats = TrySnapshotClipboard();
         try
         {
             if (!TrySetClipboardText(text))
             {
-                TypeViaUnicodeSendInput(text);
+                TypeViaUnicodeSendInput(text, ct);
                 return;
             }
-            Thread.Sleep(40);
-            PressKey("ctrl+v");
-            Thread.Sleep(90);
+            SleepCancellable(45, ct);
+            PressKey("ctrl+v", ct: ct);
+            int settleMs = text.Length > 2000 ? 350 : 250;
+            SleepCancellable(settleMs, ct);
         }
         finally
         {
-            if (saved != null)
+            if (savedFormats != null)
             {
-                try { TrySetClipboardText(saved); } catch { }
+                try { TryRestoreClipboard(savedFormats); } catch { }
             }
         }
     }
@@ -428,8 +491,9 @@ public sealed class InputEngine
     /// Smooth relative mouse movement (MOUSEEVENTF_MOVE without ABSOLUTE).
     /// Used for 3D game camera rotation and FPS/RPG look controls.
     /// </summary>
-    public void MoveMouseRelative(int dx, int dy, int steps = 12, int durationMs = 180)
+    public void MoveMouseRelative(int dx, int dy, int steps = 12, int durationMs = 180, CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
         int n = Math.Clamp(steps, 1, 120);
         int dur = Math.Clamp(durationMs, 0, 5000);
         int stepDelay = n > 1 && dur > 0 ? Math.Max(4, dur / n) : 0;
@@ -441,6 +505,7 @@ public sealed class InputEngine
 
         for (int i = 1; i <= n; i++)
         {
+            ct.ThrowIfCancellationRequested();
             accX += incX;
             accY += incY;
             int targetX = (i == n) ? dx : (int)Math.Round(accX);
@@ -468,21 +533,57 @@ public sealed class InputEngine
                         }
                     }
                 };
-                SendInput(1, inputs, InputSize);
+                SendInputsOrThrow(inputs, "mouse_relative");
             }
 
             if (stepDelay > 0 && i < n)
-                Thread.Sleep(stepDelay);
+                SleepCancellable(stepDelay, ct);
         }
     }
 
-    public void PressKey(string keyChord, int holdMs = 0, bool useScanCode = false)
+    internal static List<string> ParseKeyChord(string keyChord)
     {
+        var tokens = new List<string>();
+        if (string.IsNullOrWhiteSpace(keyChord))
+            return tokens;
+
+        string s = keyChord.Trim();
+        int i = 0;
+        while (i < s.Length)
+        {
+            while (i < s.Length && char.IsWhiteSpace(s[i])) i++;
+            if (i >= s.Length) break;
+
+            if (s[i] == '+')
+            {
+                tokens.Add("plus");
+                i++;
+                while (i < s.Length && char.IsWhiteSpace(s[i])) i++;
+                if (i < s.Length && s[i] == '+')
+                    i++;
+                continue;
+            }
+
+            int start = i;
+            while (i < s.Length && s[i] != '+') i++;
+            string tok = s[start..i].Trim();
+            if (tok.Length > 0)
+                tokens.Add(tok);
+            if (i < s.Length && s[i] == '+')
+                i++;
+        }
+
+        return tokens;
+    }
+
+    public void PressKey(string keyChord, int holdMs = 0, bool useScanCode = false, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
         if (string.IsNullOrWhiteSpace(keyChord))
             throw new ArgumentException("key cannot be empty.");
 
-        var parts = keyChord.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        if (parts.Length == 0)
+        var parts = ParseKeyChord(keyChord);
+        if (parts.Count == 0)
             throw new ArgumentException($"Invalid key chord: '{keyChord}'");
 
         var resolved = new List<(ushort Vk, bool Ext)>();
@@ -503,33 +604,40 @@ public sealed class InputEngine
 
         int effectiveHold = holdMs > 0 ? Math.Clamp(holdMs, 10, 15000) : (useScanCode ? 65 : 15);
 
-        // Press all down in order, hold, then release in reverse order
+        // Press all down in order, hold, then release in reverse order (even if cancelled).
+        var pressed = new List<(ushort Vk, bool Ext)>();
         try
         {
             foreach (var (vk, ext) in resolved)
             {
+                ct.ThrowIfCancellationRequested();
                 SendKeyEvent(vk, ext, keyUp: false, useScanCode: useScanCode);
-                Thread.Sleep(12);
+                pressed.Add((vk, ext));
+                SleepCancellable(12, ct);
             }
             if (effectiveHold > 0)
-                Thread.Sleep(effectiveHold);
+                SleepCancellable(effectiveHold, ct);
         }
         finally
         {
-            for (int i = resolved.Count - 1; i >= 0; i--)
+            for (int i = pressed.Count - 1; i >= 0; i--)
             {
-                SendKeyEvent(resolved[i].Vk, resolved[i].Ext, keyUp: true, useScanCode: useScanCode);
-                Thread.Sleep(8);
+                try
+                {
+                    SendKeyEvent(pressed[i].Vk, pressed[i].Ext, keyUp: true, useScanCode: useScanCode);
+                }
+                catch { }
+                if (i > 0) Thread.Sleep(8);
             }
         }
     }
 
-    public void HoldKey(string keyChord, int durationMs, bool useScanCode = true)
+    public void HoldKey(string keyChord, int durationMs, bool useScanCode = true, CancellationToken ct = default)
     {
-        PressKey(keyChord, holdMs: Math.Clamp(durationMs, 30, 15000), useScanCode: useScanCode);
+        PressKey(keyChord, holdMs: Math.Clamp(durationMs, 30, 15000), useScanCode: useScanCode, ct: ct);
     }
 
-    private static bool TryResolveKey(string token, out ushort vk, out bool extended, out bool impliesShift)
+    internal static bool TryResolveKey(string token, out ushort vk, out bool extended, out bool impliesShift)
     {
         vk = 0;
         extended = false;
@@ -578,7 +686,7 @@ public sealed class InputEngine
         return false;
     }
 
-    private static void SendKeyEvent(ushort vk, bool extended, bool keyUp, bool useScanCode = false)
+    private void SendKeyEvent(ushort vk, bool extended, bool keyUp, bool useScanCode = false)
     {
         uint scan = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
         uint flags = 0;
@@ -609,10 +717,10 @@ public sealed class InputEngine
                 }
             }
         };
-        SendInput(1, inputs, InputSize);
+        SendInputsOrThrow(inputs, keyUp ? "key_up" : "key_down");
     }
 
-    private static void SendMouseEvent(int normX, int normY, uint flags)
+    private void SendMouseEvent(int normX, int normY, uint flags, string action = "mouse_event")
     {
         var inputs = new[]
         {
@@ -625,10 +733,10 @@ public sealed class InputEngine
                 }
             }
         };
-        SendInput(1, inputs, InputSize);
+        SendInputsOrThrow(inputs, action);
     }
 
-    private static void SendWheelEvent(uint flag, int delta)
+    private void SendWheelEvent(uint flag, int delta)
     {
         var inputs = new[]
         {
@@ -641,7 +749,7 @@ public sealed class InputEngine
                 }
             }
         };
-        SendInput(1, inputs, InputSize);
+        SendInputsOrThrow(inputs, "mouse_wheel");
     }
 
     private static (uint Down, uint Up) ResolveMouseButton(string button)
@@ -654,7 +762,14 @@ public sealed class InputEngine
         };
     }
 
-    private static string? TryGetClipboardText()
+    private static bool IsHGlobalClipboardFormat(uint fmt)
+    {
+        if (NonHGlobalClipboardFormats.Contains(fmt)) return false;
+        if (fmt is >= 0x0200 and <= 0x03FF) return false; // CF_PRIVATEFIRST..CF_GDIOBJLAST
+        return true;
+    }
+
+    private static List<(uint Format, byte[] Data)>? TrySnapshotClipboard()
     {
         for (int attempt = 0; attempt < 5; attempt++)
         {
@@ -662,19 +777,31 @@ public sealed class InputEngine
             {
                 try
                 {
-                    if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) return null;
-                    IntPtr hData = GetClipboardData(CF_UNICODETEXT);
-                    if (hData == IntPtr.Zero) return null;
-                    IntPtr ptr = GlobalLock(hData);
-                    if (ptr == IntPtr.Zero) return null;
-                    try
+                    var snapshot = new List<(uint Format, byte[] Data)>();
+                    uint fmt = 0;
+                    while ((fmt = EnumClipboardFormats(fmt)) != 0)
                     {
-                        return Marshal.PtrToStringUni(ptr);
+                        if (!IsHGlobalClipboardFormat(fmt)) continue;
+                        IntPtr hData = GetClipboardData(fmt);
+                        if (hData == IntPtr.Zero) continue;
+
+                        ulong size = GlobalSize(hData).ToUInt64();
+                        if (size == 0 || size > (ulong)MaxClipboardFormatBackupBytes) continue;
+
+                        IntPtr ptr = GlobalLock(hData);
+                        if (ptr == IntPtr.Zero) continue;
+                        try
+                        {
+                            byte[] buf = new byte[(int)size];
+                            Marshal.Copy(ptr, buf, 0, buf.Length);
+                            snapshot.Add((fmt, buf));
+                        }
+                        finally
+                        {
+                            GlobalUnlock(hData);
+                        }
                     }
-                    finally
-                    {
-                        GlobalUnlock(hData);
-                    }
+                    return snapshot;
                 }
                 finally
                 {
@@ -684,6 +811,50 @@ public sealed class InputEngine
             Thread.Sleep(15);
         }
         return null;
+    }
+
+    private static void TryRestoreClipboard(List<(uint Format, byte[] Data)> snapshot)
+    {
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            if (OpenClipboard(IntPtr.Zero))
+            {
+                try
+                {
+                    EmptyClipboard();
+                    foreach (var (fmt, data) in snapshot)
+                    {
+                        if (data.Length == 0) continue;
+                        IntPtr hGlobal = GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)data.Length);
+                        if (hGlobal == IntPtr.Zero) continue;
+                        IntPtr ptr = GlobalLock(hGlobal);
+                        if (ptr == IntPtr.Zero)
+                        {
+                            GlobalFree(hGlobal);
+                            continue;
+                        }
+                        try
+                        {
+                            Marshal.Copy(data, 0, ptr, data.Length);
+                        }
+                        finally
+                        {
+                            GlobalUnlock(hGlobal);
+                        }
+                        if (SetClipboardData(fmt, hGlobal) == IntPtr.Zero)
+                        {
+                            GlobalFree(hGlobal);
+                        }
+                    }
+                    return;
+                }
+                finally
+                {
+                    CloseClipboard();
+                }
+            }
+            Thread.Sleep(15);
+        }
     }
 
     private static bool TrySetClipboardText(string text)

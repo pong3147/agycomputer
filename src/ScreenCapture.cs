@@ -9,6 +9,8 @@ using static ComputerUseServer.NativeMethods;
 
 namespace ComputerUseServer;
 
+internal readonly record struct BlankAnalysis(bool IsAllTransparent, bool IsAllBlack, bool IsUniformColor);
+
 public sealed class RegionInspectResult
 {
     public string Status { get; set; } = "ok";
@@ -23,13 +25,19 @@ public sealed class ScreenCapture : IDisposable
 {
     private readonly string _tempDir;
     private readonly WgcCapture _wgc = new();
+    private int _saveCounter;
+    private const int DefaultMaxRetainedTempFiles = 80;
 
     public bool IsWgcSupported => _wgc.IsSupported;
+    public string? WgcLastError => _wgc.LastError;
+
+    public bool TryWarmUpWgc(out string? error) => _wgc.TryWarmUpDevice(out error);
 
     public ScreenCapture()
     {
         _tempDir = Path.Combine(Path.GetTempPath(), "antigravity_computer_use");
         Directory.CreateDirectory(_tempDir);
+        PruneTempFiles(_tempDir, DefaultMaxRetainedTempFiles);
     }
 
     public List<MonitorInfoDto> ListMonitors()
@@ -56,14 +64,50 @@ public sealed class ScreenCapture : IDisposable
         return monitors;
     }
 
+    internal static (Rectangle? CropRect, RECT OriginRect) ComputeWgcCropAndOrigin(Size bmpSize, RECT winRect, RECT extRect)
+    {
+        if (Math.Abs(bmpSize.Width - extRect.Width) <= 2 && Math.Abs(bmpSize.Height - extRect.Height) <= 2)
+        {
+            return (null, extRect);
+        }
+
+        if (Math.Abs(bmpSize.Width - winRect.Width) <= 2 && Math.Abs(bmpSize.Height - winRect.Height) <= 2)
+        {
+            int cropX = Math.Clamp(extRect.Left - winRect.Left, 0, Math.Max(0, bmpSize.Width - 1));
+            int cropY = Math.Clamp(extRect.Top - winRect.Top, 0, Math.Max(0, bmpSize.Height - 1));
+            int cropW = Math.Clamp(extRect.Width, 1, bmpSize.Width - cropX);
+            int cropH = Math.Clamp(extRect.Height, 1, bmpSize.Height - cropY);
+
+            if (cropX > 0 || cropY > 0 || cropW < bmpSize.Width || cropH < bmpSize.Height)
+            {
+                return (new Rectangle(cropX, cropY, cropW, cropH), extRect);
+            }
+            return (null, extRect);
+        }
+
+        // Fallback: preserve alignment with captured bitmap origin rather than pairing uncropped pixels with shifted extRect.
+        var fallbackOrigin = new RECT
+        {
+            Left = winRect.Left,
+            Top = winRect.Top,
+            Right = winRect.Left + bmpSize.Width,
+            Bottom = winRect.Top + bmpSize.Height
+        };
+        return (null, fallbackOrigin);
+    }
+
     /// <summary>
     /// Captures full physical-resolution visible bitmap of a window using 3-tier fallback:
     /// 1) Windows.Graphics.Capture (WGC - works for DirectX/Vulkan/OpenGL games & occluded windows)
     /// 2) PrintWindow(PW_RENDERFULLCONTENT) (occluded-safe Win32/Electron/UWP)
     /// 3) CopyFromScreen (visible screen fallback)
     /// </summary>
-    private async Task<(Bitmap? Bitmap, RECT ExtRect, string Method)> CaptureRawWindowBitmapAsync(IntPtr hwnd, bool preferWgc = true)
+    private async Task<(Bitmap? Bitmap, RECT ExtRect, string Method)> CaptureRawWindowBitmapAsync(
+        IntPtr hwnd,
+        bool preferWgc = true,
+        CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
         if (!IsWindow(hwnd) || IsIconic(hwnd))
             return (null, default, "none");
 
@@ -79,30 +123,46 @@ public sealed class ScreenCapture : IDisposable
         int cropW = Math.Clamp(extRect.Width, 1, winRect.Width - cropX);
         int cropH = Math.Clamp(extRect.Height, 1, winRect.Height - cropY);
 
+        Bitmap? darkWgcFallback = null;
+        RECT darkWgcOrigin = extRect;
+
         // Tier 1: Windows.Graphics.Capture (WGC)
         if (preferWgc && _wgc.IsSupported)
         {
-            Bitmap? wgcBmp = await _wgc.TryCaptureWindowAsync(hwnd).ConfigureAwait(false);
+            Bitmap? wgcBmp = await _wgc.TryCaptureWindowAsync(hwnd, ct: ct).ConfigureAwait(false);
             if (wgcBmp != null)
             {
-                if (!IsBitmapBlank(wgcBmp))
+                var (cropRect, originRect) = ComputeWgcCropAndOrigin(wgcBmp.Size, winRect, extRect);
+                Bitmap candidate = wgcBmp;
+                if (cropRect.HasValue)
                 {
-                    if (wgcBmp.Width == winRect.Width && wgcBmp.Height == winRect.Height &&
-                        (cropX > 0 || cropY > 0 || cropW < winRect.Width || cropH < winRect.Height))
-                    {
-                        var trimmed = wgcBmp.Clone(new Rectangle(cropX, cropY, cropW, cropH), PixelFormat.Format32bppArgb);
-                        wgcBmp.Dispose();
-                        return (trimmed, extRect, "wgc");
-                    }
-                    return (wgcBmp, extRect, "wgc");
+                    candidate = wgcBmp.Clone(cropRect.Value, PixelFormat.Format32bppArgb);
+                    wgcBmp.Dispose();
                 }
-                wgcBmp.Dispose();
+
+                var analysis = AnalyzeBitmapBlank(candidate);
+                if (!analysis.IsAllTransparent && !analysis.IsAllBlack)
+                {
+                    return (candidate, originRect, "wgc");
+                }
+
+                if (analysis.IsAllBlack && !analysis.IsAllTransparent)
+                {
+                    // Could be a genuinely pitch-black loading screen; keep as fallback if PrintWindow/screen also yield nothing.
+                    darkWgcFallback = candidate;
+                    darkWgcOrigin = originRect;
+                }
+                else
+                {
+                    candidate.Dispose();
+                }
             }
         }
 
         // Tier 2: PrintWindow(PW_RENDERFULLCONTENT)
         try
         {
+            ct.ThrowIfCancellationRequested();
             using var fullBmp = new Bitmap(winRect.Width, winRect.Height, PixelFormat.Format32bppArgb);
             bool pwOk;
             using (var g = Graphics.FromImage(fullBmp))
@@ -115,25 +175,53 @@ public sealed class ScreenCapture : IDisposable
             if (pwOk)
             {
                 var cropped = fullBmp.Clone(new Rectangle(cropX, cropY, cropW, cropH), PixelFormat.Format32bppArgb);
-                if (!IsBitmapBlank(cropped))
+                var analysis = AnalyzeBitmapBlank(cropped);
+                if (!analysis.IsAllTransparent && !analysis.IsUniformColor)
+                {
+                    darkWgcFallback?.Dispose();
                     return (cropped, extRect, "print_window");
+                }
                 cropped.Dispose();
             }
+        }
+        catch (OperationCanceledException)
+        {
+            darkWgcFallback?.Dispose();
+            throw;
         }
         catch { }
 
         // Tier 3: Screen region fallback
         try
         {
+            ct.ThrowIfCancellationRequested();
             var fallback = new Bitmap(extRect.Width, extRect.Height, PixelFormat.Format32bppArgb);
             using (var g = Graphics.FromImage(fallback))
             {
                 g.CopyFromScreen(extRect.Left, extRect.Top, 0, 0, new Size(extRect.Width, extRect.Height), CopyPixelOperation.SourceCopy);
             }
+            var analysis = AnalyzeBitmapBlank(fallback);
+            if (!analysis.IsAllTransparent && !analysis.IsAllBlack)
+            {
+                darkWgcFallback?.Dispose();
+                return (fallback, extRect, "screen_fallback");
+            }
+            if (darkWgcFallback != null)
+            {
+                fallback.Dispose();
+                return (darkWgcFallback, darkWgcOrigin, "wgc");
+            }
             return (fallback, extRect, "screen_fallback");
+        }
+        catch (OperationCanceledException)
+        {
+            darkWgcFallback?.Dispose();
+            throw;
         }
         catch
         {
+            if (darkWgcFallback != null)
+                return (darkWgcFallback, darkWgcOrigin, "wgc");
             return (null, extRect, "failed");
         }
     }
@@ -146,10 +234,14 @@ public sealed class ScreenCapture : IDisposable
         bool isPopup = false,
         IReadOnlyList<CachedElement>? annotateElements = null,
         string? outputPath = null,
-        bool preferWgc = true)
+        bool preferWgc = true,
+        string format = "png",
+        int quality = 85,
+        bool preserveLosslessForOcr = false,
+        CancellationToken ct = default)
     {
         IntPtr hwnd = new(win.Id);
-        var (cropped, extRect, captureMethod) = await CaptureRawWindowBitmapAsync(hwnd, preferWgc).ConfigureAwait(false);
+        var (cropped, extRect, captureMethod) = await CaptureRawWindowBitmapAsync(hwnd, preferWgc, ct).ConfigureAwait(false);
         if (cropped == null)
             return (null, null);
 
@@ -175,7 +267,9 @@ public sealed class ScreenCapture : IDisposable
                 DrawSetOfMarks(cropped, annotateElements, extRect.Left, extRect.Top, scaleX, scaleY);
             }
 
-            return SaveAndRegister(cropped, state, win.Id, extRect.Left, extRect.Top, physW, physH, zIndex, captureMethod, isPopup, outputPath);
+            return SaveAndRegister(
+                cropped, state, win.Id, extRect.Left, extRect.Top, physW, physH,
+                zIndex, captureMethod, isPopup, outputPath, format, quality, preserveLosslessForOcr);
         }
         finally
         {
@@ -198,10 +292,13 @@ public sealed class ScreenCapture : IDisposable
         double? height = null,
         double zoom = 2.0,
         bool includeOcr = true,
-        bool preferWgc = true)
+        bool preferWgc = true,
+        string format = "png",
+        int quality = 85,
+        CancellationToken ct = default)
     {
         IntPtr hwnd = new(win.Id);
-        var (fullBmp, extRect, captureMethod) = await CaptureRawWindowBitmapAsync(hwnd, preferWgc).ConfigureAwait(false);
+        var (fullBmp, extRect, captureMethod) = await CaptureRawWindowBitmapAsync(hwnd, preferWgc, ct).ConfigureAwait(false);
         if (fullBmp == null)
             throw new InvalidOperationException($"Failed to capture window {win.Id} ('{win.Title}') for region inspection.");
 
@@ -227,16 +324,18 @@ public sealed class ScreenCapture : IDisposable
                 int originY = extRect.Top + ry;
                 var (info, cached) = SaveAndRegister(
                     outputBmp, state, win.Id, originX, originY, rw, rh,
-                    zIndex: 0, captureMethod: $"{captureMethod}_region", isPopup: false, outputPath: null);
+                    zIndex: 0, captureMethod: $"{captureMethod}_region", isPopup: false, outputPath: null,
+                    format: format, quality: quality, preserveLosslessForOcr: includeOcr);
 
                 if (cached != null)
                     state.SaveDesktopScreenshot(cached);
 
                 List<OcrLineInfo>? ocrLines = null;
                 string? ocrText = null;
-                if (includeOcr && info.ImageBytes != null)
+                byte[]? ocrSource = info.LosslessPngBytes ?? info.ImageBytes;
+                if (includeOcr && ocrSource != null)
                 {
-                    ocrLines = await RunWindowsOcrAsync(info.ImageBytes).ConfigureAwait(false);
+                    ocrLines = await RunWindowsOcrAsync(ocrSource).ConfigureAwait(false);
                     if (ocrLines.Count > 0)
                         ocrText = string.Join("\n", ocrLines.Select(l => l.Text));
                 }
@@ -311,7 +410,9 @@ public sealed class ScreenCapture : IDisposable
         bool drawGrid = false,
         bool drawCursor = true,
         int maxWidth = 1600,
-        string? outputPath = null)
+        string? outputPath = null,
+        string format = "png",
+        int quality = 85)
     {
         int capX, capY, capW, capH;
         var monitors = ListMonitors();
@@ -378,7 +479,8 @@ public sealed class ScreenCapture : IDisposable
 
             var (info, cached) = SaveAndRegister(
                 finalBmp, state, windowId: 0, capX, capY, capW, capH,
-                zIndex: 0, captureMethod: "desktop_screen", isPopup: false, outputPath: outputPath);
+                zIndex: 0, captureMethod: "desktop_screen", isPopup: false, outputPath: outputPath,
+                format: format, quality: quality);
             if (cached != null)
                 state.SaveDesktopScreenshot(cached);
             return info;
@@ -387,6 +489,58 @@ public sealed class ScreenCapture : IDisposable
         {
             if (ownsFinal) finalBmp.Dispose();
         }
+    }
+
+    internal static (byte[] Bytes, string MimeType, string Extension) EncodeBitmap(Bitmap bmp, string format = "png", int quality = 85)
+    {
+        string norm = (format ?? "png").Trim().ToLowerInvariant();
+        if (norm is "jpeg" or "jpg")
+        {
+            var codec = ImageCodecInfo.GetImageEncoders().FirstOrDefault(c => c.FormatID == ImageFormat.Jpeg.Guid);
+            if (codec != null)
+            {
+                using var ms = new MemoryStream();
+                using var ep = new EncoderParameters(1);
+                ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)Math.Clamp(quality, 30, 100));
+                bmp.Save(ms, codec, ep);
+                return (ms.ToArray(), "image/jpeg", ".jpg");
+            }
+        }
+
+        using var pngMs = new MemoryStream();
+        bmp.Save(pngMs, ImageFormat.Png);
+        return (pngMs.ToArray(), "image/png", ".png");
+    }
+
+    internal static int PruneTempFiles(string directory, int maxRetained = DefaultMaxRetainedTempFiles)
+    {
+        if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
+            return 0;
+
+        int deleted = 0;
+        try
+        {
+            var files = Directory.EnumerateFiles(directory, "ss_*.*")
+                .Where(f => f.EndsWith(".png", StringComparison.OrdinalIgnoreCase) ||
+                            f.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase) ||
+                            f.EndsWith(".jpeg", StringComparison.OrdinalIgnoreCase))
+                .Select(f => new FileInfo(f))
+                .OrderByDescending(fi => fi.LastWriteTimeUtc)
+                .ToList();
+
+            foreach (var fi in files.Skip(Math.Max(0, maxRetained)))
+            {
+                try
+                {
+                    fi.Delete();
+                    deleted++;
+                }
+                catch { }
+            }
+        }
+        catch { }
+
+        return deleted;
     }
 
     private (ScreenshotInfo Info, CachedScreenshot Cached) SaveAndRegister(
@@ -400,23 +554,42 @@ public sealed class ScreenCapture : IDisposable
         int zIndex,
         string captureMethod,
         bool isPopup,
-        string? outputPath)
+        string? outputPath,
+        string format = "png",
+        int quality = 85,
+        bool preserveLosslessForOcr = false)
     {
         double scaleX = physW / (double)bmp.Width;
         double scaleY = physH / (double)bmp.Height;
 
+        var (encodedBytes, mimeType, ext) = EncodeBitmap(bmp, format, quality);
+        byte[]? losslessPngBytes = null;
+        if (preserveLosslessForOcr)
+        {
+            if (mimeType == "image/png")
+            {
+                losslessPngBytes = encodedBytes;
+            }
+            else
+            {
+                (losslessPngBytes, _, _) = EncodeBitmap(bmp, "png", 100);
+            }
+        }
+
         string ssId = state.NextScreenshotId();
         string savePath = string.IsNullOrWhiteSpace(outputPath)
-            ? Path.Combine(_tempDir, $"{ssId}.png")
+            ? Path.Combine(_tempDir, $"{ssId}{ext}")
             : Path.GetFullPath(outputPath);
 
         string? dir = Path.GetDirectoryName(savePath);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
-        using var ms = new MemoryStream();
-        bmp.Save(ms, ImageFormat.Png);
-        byte[] pngBytes = ms.ToArray();
-        File.WriteAllBytes(savePath, pngBytes);
+        File.WriteAllBytes(savePath, encodedBytes);
+
+        if (string.IsNullOrWhiteSpace(outputPath) && Interlocked.Increment(ref _saveCounter) % 10 == 0)
+        {
+            PruneTempFiles(_tempDir, DefaultMaxRetainedTempFiles);
+        }
 
         var cached = new CachedScreenshot
         {
@@ -449,8 +622,9 @@ public sealed class ScreenCapture : IDisposable
             ZIndex = zIndex,
             CaptureMethod = captureMethod,
             IsPopup = isPopup,
-            ImageBytes = pngBytes,
-            MimeType = "image/png"
+            ImageBytes = encodedBytes,
+            LosslessPngBytes = losslessPngBytes,
+            MimeType = mimeType
         };
 
         return (info, cached);
@@ -465,6 +639,20 @@ public sealed class ScreenCapture : IDisposable
         g.PixelOffsetMode = PixelOffsetMode.HighQuality;
         g.DrawImage(src, 0, 0, newW, newH);
         return resized;
+    }
+
+    public (bool Available, string? Language) ProbeWindowsOcr()
+    {
+        try
+        {
+            var engine = OcrEngine.TryCreateFromUserProfileLanguages();
+            if (engine == null) return (false, null);
+            return (true, engine.RecognizerLanguage?.LanguageTag);
+        }
+        catch
+        {
+            return (false, null);
+        }
     }
 
     public async Task<List<OcrLineInfo>> RunWindowsOcrAsync(byte[] pngBytes)
@@ -510,30 +698,58 @@ public sealed class ScreenCapture : IDisposable
         return results;
     }
 
-    private static bool IsBitmapBlank(Bitmap bmp)
+    internal static BlankAnalysis AnalyzeBitmapBlank(Bitmap bmp)
     {
         int w = bmp.Width;
         int h = bmp.Height;
-        if (w <= 0 || h <= 0) return true;
+        if (w <= 0 || h <= 0)
+            return new BlankAnalysis(true, true, true);
 
         int stepX = Math.Max(1, w / 16);
         int stepY = Math.Max(1, h / 16);
-        Color? first = null;
-        int nonBlack = 0;
+        bool allTransparent = true;
+        bool allBlack = true;
+        bool uniform = true;
+        uint? firstArgb = null;
 
-        for (int y = stepY / 2; y < h; y += stepY)
+        var bd = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
         {
-            for (int x = stepX / 2; x < w; x += stepX)
+            int stride = Math.Abs(bd.Stride);
+            byte[] row = new byte[w * 4];
+            for (int y = stepY / 2; y < h; y += stepY)
             {
-                var c = bmp.GetPixel(x, y);
-                if (c.R != 0 || c.G != 0 || c.B != 0)
-                    nonBlack++;
-                if (first == null) first = c;
-                else if (c.ToArgb() != first.Value.ToArgb())
-                    return false;
+                IntPtr rowPtr = bd.Stride >= 0
+                    ? IntPtr.Add(bd.Scan0, y * bd.Stride)
+                    : IntPtr.Add(bd.Scan0, (h - 1 - y) * stride);
+                Marshal.Copy(rowPtr, row, 0, row.Length);
+
+                for (int x = stepX / 2; x < w; x += stepX)
+                {
+                    int off = x * 4;
+                    byte b = row[off];
+                    byte g = row[off + 1];
+                    byte r = row[off + 2];
+                    byte a = row[off + 3];
+
+                    if (a != 0) allTransparent = false;
+                    if (r != 0 || g != 0 || b != 0) allBlack = false;
+
+                    uint argb = ((uint)a << 24) | ((uint)r << 16) | ((uint)g << 8) | b;
+                    if (firstArgb == null) firstArgb = argb;
+                    else if (argb != firstArgb.Value) uniform = false;
+
+                    if (!allTransparent && !allBlack && !uniform)
+                        return new BlankAnalysis(false, false, false);
+                }
             }
         }
-        return nonBlack == 0;
+        finally
+        {
+            bmp.UnlockBits(bd);
+        }
+
+        return new BlankAnalysis(allTransparent, allBlack, uniform);
     }
 
     private static void DrawSetOfMarks(
