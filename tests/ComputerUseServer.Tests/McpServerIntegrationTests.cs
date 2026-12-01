@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -9,135 +10,346 @@ public class McpServerIntegrationTests
 {
     private static string GetServerExePath()
     {
-        string repoRoot = RepoLocator.FindRepoRoot();
-        string releaseExe = Path.Combine(repoRoot, "src", "bin", "Release", "net10.0-windows10.0.22621.0", "ComputerUseServer.exe");
-        if (File.Exists(releaseExe)) return releaseExe;
-
+        // ALWAYS prefer the freshly built ComputerUseServer.exe copied alongside the test assembly
+        // by ProjectReference (never prefer a potentially stale src/bin/Release binary).
         string localExe = Path.Combine(AppContext.BaseDirectory, "ComputerUseServer.exe");
-        if (File.Exists(localExe)) return localExe;
+        if (File.Exists(localExe))
+            return localExe;
 
-        throw new FileNotFoundException("ComputerUseServer.exe not found.");
+        throw new FileNotFoundException(
+            $"Freshly built ComputerUseServer.exe not found alongside test assembly in '{AppContext.BaseDirectory}'.");
     }
 
-    private static Process StartMcpProcess()
+    private sealed class McpProcessSession : IDisposable
     {
-        var psi = new ProcessStartInfo
+        public Process Process { get; }
+        private readonly ConcurrentQueue<string> _stderrLines = new();
+
+        public McpProcessSession()
         {
-            FileName = GetServerExePath(),
-            Arguments = "--mcp",
-            UseShellExecute = false,
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            StandardInputEncoding = new UTF8Encoding(false),
-            StandardOutputEncoding = Encoding.UTF8,
-            StandardErrorEncoding = Encoding.UTF8,
-            CreateNoWindow = true
-        };
-        return Process.Start(psi) ?? throw new InvalidOperationException("Failed to start ComputerUseServer.exe --mcp");
-    }
+            var psi = new ProcessStartInfo
+            {
+                FileName = GetServerExePath(),
+                Arguments = "--mcp",
+                UseShellExecute = false,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardInputEncoding = new UTF8Encoding(false),
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
+                CreateNoWindow = true
+            };
 
-    private static async Task<JsonObject> ReadJsonLineAsync(StreamReader reader, int timeoutMs = 10000)
-    {
-        using var cts = new CancellationTokenSource(timeoutMs);
-        string? line = await reader.ReadLineAsync(cts.Token);
-        Assert.NotNull(line);
-        return JsonNode.Parse(line!)!.AsObject();
+            Process = Process.Start(psi)
+                ?? throw new InvalidOperationException("Failed to start ComputerUseServer.exe --mcp");
+
+            // Always drain StandardError asynchronously so pipe buffers can never fill and deadlock.
+            Process.ErrorDataReceived += (_, e) =>
+            {
+                if (e.Data != null)
+                    _stderrLines.Enqueue(e.Data);
+            };
+            Process.BeginErrorReadLine();
+        }
+
+        public string GetStderrSummary() => string.Join("\n", _stderrLines);
+
+        public async Task SendLineAsync(string jsonLine)
+        {
+            await Process.StandardInput.WriteLineAsync(jsonLine);
+            await Process.StandardInput.FlushAsync();
+        }
+
+        public async Task<JsonObject> ReadJsonLineAsync(int timeoutMs = 10000)
+        {
+            using var cts = new CancellationTokenSource(timeoutMs);
+            string? line = await Process.StandardOutput.ReadLineAsync(cts.Token);
+            Assert.True(line != null, $"Expected JSON-RPC line from MCP server stdout, got EOF. Stderr: {GetStderrSummary()}");
+            return JsonNode.Parse(line!)!.AsObject();
+        }
+
+        public async Task<int> CloseStdinAndWaitForExitAsync(TimeSpan? timeout = null)
+        {
+            Process.StandardInput.Close();
+            using var cts = new CancellationTokenSource(timeout ?? TimeSpan.FromSeconds(10));
+            await Process.WaitForExitAsync(cts.Token);
+            return Process.ExitCode;
+        }
+
+        public void Dispose()
+        {
+            if (!Process.HasExited)
+            {
+                try { Process.Kill(entireProcessTree: true); } catch { }
+                try { Process.WaitForExit(3000); } catch { }
+            }
+            Process.Dispose();
+        }
     }
 
     [Fact]
     public async Task McpInitializeToolsResourcesPromptsAndNonBlockingPingAndCancel()
     {
-        using var proc = StartMcpProcess();
-        try
+        using var mcp = new McpProcessSession();
+
+        // 1. initialize (protocol negotiation)
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}""");
+        var initResp = await mcp.ReadJsonLineAsync();
+        Assert.Equal("2025-03-26", initResp["result"]?["protocolVersion"]?.GetValue<string>());
+
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","method":"notifications/initialized"}""");
+
+        // 2. tools/list: 22 tools including computer_release_all_inputs + full computer_sequence step schema
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":2,"method":"tools/list"}""");
+        var toolsResp = await mcp.ReadJsonLineAsync();
+        var tools = toolsResp["result"]?["tools"]?.AsArray();
+        Assert.NotNull(tools);
+        Assert.Equal(22, tools!.Count);
+
+        var toolNames = tools.Select(t => t?["name"]?.GetValue<string>() ?? "").ToHashSet(StringComparer.Ordinal);
+        Assert.Contains("computer_release_all_inputs", toolNames);
+
+        var releaseTool = tools.First(t => t?["name"]?.GetValue<string>() == "computer_release_all_inputs")!.AsObject();
+        Assert.NotNull(releaseTool["inputSchema"]?["properties"]?["release_common_modifiers"]);
+
+        var getWinState = tools.First(t => t?["name"]?.GetValue<string>() == "computer_get_window_state")!.AsObject();
+        var winStateProps = getWinState["inputSchema"]?["properties"]?.AsObject();
+        Assert.NotNull(winStateProps?["format"]);
+        Assert.NotNull(winStateProps?["quality"]);
+        Assert.NotNull(winStateProps?["ocr_lang"]);
+        Assert.NotNull(winStateProps?["include_popups"]);
+
+        var seqTool = tools.First(t => t?["name"]?.GetValue<string>() == "computer_sequence")!.AsObject();
+        var stepProps = seqTool["inputSchema"]?["properties"]?["steps"]?["items"]?["properties"]?.AsObject();
+        Assert.NotNull(stepProps);
+        string[] expectedStepProps =
         {
-            // 1. initialize (protocol negotiation)
-            await proc.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}""");
-            await proc.StandardInput.FlushAsync();
-            var initResp = await ReadJsonLineAsync(proc.StandardOutput);
-            Assert.Equal("2025-03-26", initResp["result"]?["protocolVersion"]?.GetValue<string>());
-
-            await proc.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","method":"notifications/initialized"}""");
-
-            // 2. tools/list + format/quality check
-            await proc.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","id":2,"method":"tools/list"}""");
-            await proc.StandardInput.FlushAsync();
-            var toolsResp = await ReadJsonLineAsync(proc.StandardOutput);
-            var tools = toolsResp["result"]?["tools"]?.AsArray();
-            Assert.NotNull(tools);
-            Assert.Equal(21, tools!.Count);
-
-            var getWinState = tools.First(t => t?["name"]?.GetValue<string>() == "computer_get_window_state")!.AsObject();
-            var props = getWinState["inputSchema"]?["properties"]?.AsObject();
-            Assert.NotNull(props?["format"]);
-            Assert.NotNull(props?["quality"]);
-
-            // 3. resources/list & prompts/list
-            await proc.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","id":3,"method":"resources/list"}""");
-            await proc.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","id":4,"method":"prompts/list"}""");
-            await proc.StandardInput.FlushAsync();
-            var resResp = await ReadJsonLineAsync(proc.StandardOutput);
-            var promptResp = await ReadJsonLineAsync(proc.StandardOutput);
-            Assert.Empty(resResp["result"]?["resources"]?.AsArray()!);
-            Assert.Empty(promptResp["result"]?["prompts"]?.AsArray()!);
-
-            // 4. Non-blocking ping while computer_wait(3000ms) runs
-            await proc.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"computer_wait","arguments":{"ms":3000}}}""");
-            await proc.StandardInput.FlushAsync();
-            await Task.Delay(120);
-
-            var sw = Stopwatch.StartNew();
-            await proc.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","id":11,"method":"ping"}""");
-            await proc.StandardInput.FlushAsync();
-
-            var first = await ReadJsonLineAsync(proc.StandardOutput, 5000);
-            sw.Stop();
-            Assert.Equal(11, first["id"]?.GetValue<int>());
-            Assert.True(sw.ElapsedMilliseconds < 1500, $"Ping was blocked for {sw.ElapsedMilliseconds}ms");
-
-            var waitDone = await ReadJsonLineAsync(proc.StandardOutput, 6000);
-            Assert.Equal(10, waitDone["id"]?.GetValue<int>());
-            Assert.False(waitDone["result"]?["isError"]?.GetValue<bool>());
-
-            // 5. notifications/cancelled interrupts computer_wait(10000ms)
-            var cancelSw = Stopwatch.StartNew();
-            await proc.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"computer_wait","arguments":{"ms":10000}}}""");
-            await proc.StandardInput.FlushAsync();
-            await Task.Delay(150);
-
-            await proc.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":20}}""");
-            await proc.StandardInput.FlushAsync();
-
-            var cancelResp = await ReadJsonLineAsync(proc.StandardOutput, 4000);
-            cancelSw.Stop();
-            Assert.Equal(20, cancelResp["id"]?.GetValue<int>());
-            Assert.True(cancelResp["result"]?["isError"]?.GetValue<bool>());
-            Assert.Contains("cancelled", cancelResp["result"]?["content"]?[0]?["text"]?.GetValue<string>() ?? "", StringComparison.OrdinalIgnoreCase);
-            Assert.True(cancelSw.ElapsedMilliseconds < 2500, $"Cancel took too long: {cancelSw.ElapsedMilliseconds}ms");
-
-            // 6. computer_js end-to-end via MCP
-            await proc.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"computer_js","arguments":{"code":"globalThis.mcpVal = 7 * 6; return globalThis.mcpVal;"}}}""");
-            await proc.StandardInput.FlushAsync();
-            var jsResp = await ReadJsonLineAsync(proc.StandardOutput, 10000);
-            Assert.Equal(30, jsResp["id"]?.GetValue<int>());
-            Assert.False(jsResp["result"]?["isError"]?.GetValue<bool>());
-            Assert.Contains("42", jsResp["result"]?["content"]?[0]?["text"]?.GetValue<string>() ?? "");
-
-            proc.StandardInput.Close();
-            await proc.WaitForExitAsync();
-            Assert.Equal(0, proc.ExitCode);
-        }
-        finally
+            "type", "key", "keys", "repeat", "interval_ms", "duration_ms", "hold_ms",
+            "scancode", "allow_screen_reader_keys", "x", "y", "element_index",
+            "screenshot_id", "dx", "dy", "steps", "button", "click_count", "clicks",
+            "modifiers", "text", "method", "clear_first", "press_enter", "sensitive",
+            "ms", "direction", "scroll_x", "scroll_y"
+        };
+        foreach (string prop in expectedStepProps)
         {
-            if (!proc.HasExited)
-            {
-                try { proc.Kill(entireProcessTree: true); } catch { }
-            }
+            Assert.True(stepProps!.ContainsKey(prop), $"computer_sequence.steps.items.properties missing '{prop}'.");
         }
+
+        // 3. resources/list & prompts/list
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":3,"method":"resources/list"}""");
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":4,"method":"prompts/list"}""");
+        var resResp = await mcp.ReadJsonLineAsync();
+        var promptResp = await mcp.ReadJsonLineAsync();
+        Assert.Empty(resResp["result"]?["resources"]?.AsArray()!);
+        Assert.Empty(promptResp["result"]?["prompts"]?.AsArray()!);
+
+        // 4. Non-blocking ping while computer_wait(2500ms) runs
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"computer_wait","arguments":{"ms":2500}}}""");
+        var sw = Stopwatch.StartNew();
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":11,"method":"ping"}""");
+
+        var first = await mcp.ReadJsonLineAsync(5000);
+        sw.Stop();
+        Assert.Equal(11, first["id"]?.GetValue<int>());
+        Assert.True(sw.ElapsedMilliseconds < 1500, $"Ping was blocked for {sw.ElapsedMilliseconds}ms");
+
+        var waitDone = await mcp.ReadJsonLineAsync(6000);
+        Assert.Equal(10, waitDone["id"]?.GetValue<int>());
+        Assert.False(waitDone["result"]?["isError"]?.GetValue<bool>());
+
+        // 5. notifications/cancelled interrupts computer_wait(10000ms)
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"computer_wait","arguments":{"ms":10000}}}""");
+        // Deterministic barrier: ping round-trip guarantees request 20 has been read and dispatched.
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":21,"method":"ping"}""");
+        var barrierResp = await mcp.ReadJsonLineAsync(5000);
+        Assert.Equal(21, barrierResp["id"]?.GetValue<int>());
+
+        var cancelSw = Stopwatch.StartNew();
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":20}}""");
+
+        var cancelResp = await mcp.ReadJsonLineAsync(4000);
+        cancelSw.Stop();
+        Assert.Equal(20, cancelResp["id"]?.GetValue<int>());
+        Assert.True(cancelResp["result"]?["isError"]?.GetValue<bool>());
+        Assert.Contains("cancelled", cancelResp["result"]?["content"]?[0]?["text"]?.GetValue<string>() ?? "", StringComparison.OrdinalIgnoreCase);
+        Assert.True(cancelSw.ElapsedMilliseconds < 2500, $"Cancel took too long: {cancelSw.ElapsedMilliseconds}ms");
+
+        // 6. computer_release_all_inputs succeeds via MCP
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"computer_release_all_inputs","arguments":{"release_common_modifiers":false}}}""");
+        var relResp = await mcp.ReadJsonLineAsync(5000);
+        Assert.Equal(25, relResp["id"]?.GetValue<int>());
+        Assert.False(relResp["result"]?["isError"]?.GetValue<bool>());
+        var relPayload = JsonNode.Parse(relResp["result"]?["content"]?[0]?["text"]?.GetValue<string>() ?? "{}")!.AsObject();
+        Assert.Equal("ok", relPayload["status"]?.GetValue<string>());
+        Assert.NotNull(relPayload["keysReleased"]);
+        Assert.NotNull(relPayload["mouseButtonsReleased"]);
+
+        // 7. computer_js end-to-end via MCP
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"computer_js","arguments":{"code":"globalThis.mcpVal = 7 * 6; return globalThis.mcpVal;"}}}""");
+        var jsResp = await mcp.ReadJsonLineAsync(10000);
+        Assert.Equal(30, jsResp["id"]?.GetValue<int>());
+        Assert.False(jsResp["result"]?["isError"]?.GetValue<bool>());
+        Assert.Contains("42", jsResp["result"]?["content"]?[0]?["text"]?.GetValue<string>() ?? "");
+
+        int exitCode = await mcp.CloseStdinAndWaitForExitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(0, exitCode);
     }
 
     [Fact]
-    public async Task CliSelfTestPassesAllProbes()
+    public async Task McpProtocolHardeningRejectsMalformedRequestsWithoutCrashing()
+    {
+        using var mcp = new McpProcessSession();
+
+        // 1. Invalid JSON -> -32700 Parse error
+        await mcp.SendLineAsync("{not-valid-json");
+        var parseErr = await mcp.ReadJsonLineAsync();
+        Assert.Equal(-32700, parseErr["error"]?["code"]?.GetValue<int>());
+        Assert.Null(parseErr["id"]);
+
+        // 2. JSON-RPC batch array -> -32600 Invalid Request
+        await mcp.SendLineAsync("""[{"jsonrpc":"2.0","id":1,"method":"ping"}]""");
+        var batchErr = await mcp.ReadJsonLineAsync();
+        Assert.Equal(-32600, batchErr["error"]?["code"]?.GetValue<int>());
+
+        // 3. Primitive JSON roots -> -32600 Invalid Request
+        await mcp.SendLineAsync("\"hello\"");
+        var strRootErr = await mcp.ReadJsonLineAsync();
+        Assert.Equal(-32600, strRootErr["error"]?["code"]?.GetValue<int>());
+
+        await mcp.SendLineAsync("12345");
+        var numRootErr = await mcp.ReadJsonLineAsync();
+        Assert.Equal(-32600, numRootErr["error"]?["code"]?.GetValue<int>());
+
+        // 4. Non-string method -> -32600 Invalid Request
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":2,"method":123}""");
+        var methodErr = await mcp.ReadJsonLineAsync();
+        Assert.Equal(2, methodErr["id"]?.GetValue<int>());
+        Assert.Equal(-32600, methodErr["error"]?["code"]?.GetValue<int>());
+
+        // 5. Non-object params on initialize -> -32602 Invalid params
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":3,"method":"initialize","params":[]}""");
+        var initParamsErr = await mcp.ReadJsonLineAsync();
+        Assert.Equal(3, initParamsErr["id"]?.GetValue<int>());
+        Assert.Equal(-32602, initParamsErr["error"]?["code"]?.GetValue<int>());
+
+        // 6. Non-object params on notifications/cancelled (with id) -> -32602 Invalid params
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":4,"method":"notifications/cancelled","params":"bad"}""");
+        var cancelParamsErr = await mcp.ReadJsonLineAsync();
+        Assert.Equal(4, cancelParamsErr["id"]?.GetValue<int>());
+        Assert.Equal(-32602, cancelParamsErr["error"]?["code"]?.GetValue<int>());
+
+        // 7. Non-object params on tools/call -> -32602 Invalid params
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":5,"method":"tools/call","params":42}""");
+        var callParamsErr = await mcp.ReadJsonLineAsync();
+        Assert.Equal(5, callParamsErr["id"]?.GetValue<int>());
+        Assert.Equal(-32602, callParamsErr["error"]?["code"]?.GetValue<int>());
+
+        // 8. Non-object arguments on tools/call -> -32602 Invalid params
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"computer_wait","arguments":"{}"}}""");
+        var callArgsErr = await mcp.ReadJsonLineAsync();
+        Assert.Equal(6, callArgsErr["id"]?.GetValue<int>());
+        Assert.Equal(-32602, callArgsErr["error"]?["code"]?.GetValue<int>());
+
+        // 9. Unknown tool -> -32602 Invalid params
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"nonexistent_tool_xyz","arguments":{}}}""");
+        var unknownToolErr = await mcp.ReadJsonLineAsync();
+        Assert.Equal(7, unknownToolErr["id"]?.GetValue<int>());
+        Assert.Equal(-32602, unknownToolErr["error"]?["code"]?.GetValue<int>());
+
+        // 10. Server stayed alive and responsive throughout every malformed frame!
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":99,"method":"ping"}""");
+        var pingResp = await mcp.ReadJsonLineAsync();
+        Assert.Equal(99, pingResp["id"]?.GetValue<int>());
+        Assert.NotNull(pingResp["result"]);
+
+        int exitCode = await mcp.CloseStdinAndWaitForExitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(0, exitCode);
+    }
+
+    [Fact]
+    public async Task McpNotificationsWithoutIdEmitZeroResponseLines()
+    {
+        using var mcp = new McpProcessSession();
+
+        // Send notifications without "id" (including non-object params on a notification).
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","method":"notifications/initialized"}""");
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":999}}""");
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","method":"notifications/cancelled","params":"bad"}""");
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","method":"ping"}""");
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","method":"tools/list"}""");
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":"2025-03-26"}}""");
+
+        // Follow with a sentinel request; it MUST be the very first response emitted on stdout.
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":777,"method":"ping"}""");
+        var firstResp = await mcp.ReadJsonLineAsync();
+        Assert.Equal(777, firstResp["id"]?.GetValue<int>());
+        Assert.NotNull(firstResp["result"]);
+
+        int exitCode = await mcp.CloseStdinAndWaitForExitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(0, exitCode);
+    }
+
+    [Fact]
+    public async Task McpBlocksScreenReaderShortcutsWithoutSendingInput()
+    {
+        using var mcp = new McpProcessSession();
+
+        string[] blockedChords = { "ctrl+alt+\\", "insert+q", "capslock+n" };
+        for (int i = 0; i < blockedChords.Length; i++)
+        {
+            int id = 100 + i;
+            var req = new JsonObject
+            {
+                ["jsonrpc"] = "2.0",
+                ["id"] = id,
+                ["method"] = "tools/call",
+                ["params"] = new JsonObject
+                {
+                    ["name"] = "computer_press_key",
+                    ["arguments"] = new JsonObject
+                    {
+                        ["key"] = blockedChords[i]
+                    }
+                }
+            };
+
+            await mcp.SendLineAsync(req.ToJsonString());
+            var resp = await mcp.ReadJsonLineAsync(5000);
+            Assert.Equal(id, resp["id"]?.GetValue<int>());
+            Assert.True(resp["result"]?["isError"]?.GetValue<bool>(),
+                $"Expected screen-reader shortcut '{blockedChords[i]}' to return isError=true.");
+            string text = resp["result"]?["content"]?[0]?["text"]?.GetValue<string>() ?? "";
+            Assert.Contains("Blocked screen-reader", text, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("allow_screen_reader_keys", text, StringComparison.OrdinalIgnoreCase);
+        }
+
+        int exitCode = await mcp.CloseStdinAndWaitForExitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(0, exitCode);
+    }
+
+    [Fact]
+    public async Task McpStdinEofCancelsInFlightWaitCleanlyWithinTwoSeconds()
+    {
+        using var mcp = new McpProcessSession();
+
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":50,"method":"tools/call","params":{"name":"computer_wait","arguments":{"ms":10000}}}""");
+        // Deterministic barrier: ping round-trip confirms computer_wait is already in-flight.
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":51,"method":"ping"}""");
+        var barrierResp = await mcp.ReadJsonLineAsync(5000);
+        Assert.Equal(51, barrierResp["id"]?.GetValue<int>());
+
+        var sw = Stopwatch.StartNew();
+        int exitCode = await mcp.CloseStdinAndWaitForExitAsync(TimeSpan.FromSeconds(10));
+        sw.Stop();
+
+        Assert.Equal(0, exitCode);
+        Assert.True(sw.ElapsedMilliseconds < 2000,
+            $"Expected stdin EOF to cancel in-flight computer_wait(10000) within 2000ms, took {sw.ElapsedMilliseconds}ms.");
+    }
+
+    [Fact]
+    public async Task CliSelfTestReturnsValidCiSafeProbeSchema()
     {
         var psi = new ProcessStartInfo
         {
@@ -150,18 +362,86 @@ public class McpServerIntegrationTests
             StandardErrorEncoding = Encoding.UTF8,
             CreateNoWindow = true
         };
-        using var proc = Process.Start(psi)!;
-        string stdout = await proc.StandardOutput.ReadToEndAsync();
-        string stderr = await proc.StandardError.ReadToEndAsync();
-        await proc.WaitForExitAsync();
 
-        Assert.True(proc.ExitCode == 0, $"self-test exited {proc.ExitCode}: {stderr}");
-        var obj = JsonNode.Parse(stdout)!.AsObject();
-        Assert.Equal("ok", obj["status"]?.GetValue<string>());
-        Assert.Equal(40, obj["inputStructBytes"]?.GetValue<int>());
-        Assert.True(obj["wgcSupported"]?.GetValue<bool>());
-        Assert.True(obj["ocrAvailable"]?.GetValue<bool>());
-        Assert.True(obj["uiaAvailable"]?.GetValue<bool>());
-        Assert.True(obj["nodeReplAvailable"]?.GetValue<bool>());
+        using var proc = Process.Start(psi)
+            ?? throw new InvalidOperationException("Failed to start ComputerUseServer.exe self-test");
+
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            // Drain stdout and stderr concurrently so neither pipe can ever deadlock.
+            Task<string> stdoutTask = proc.StandardOutput.ReadToEndAsync(cts.Token);
+            Task<string> stderrTask = proc.StandardError.ReadToEndAsync(cts.Token);
+
+            await proc.WaitForExitAsync(cts.Token);
+            string stdout = await stdoutTask;
+            string stderr = await stderrTask;
+
+            Assert.True(proc.ExitCode is 0 or 1, $"Unexpected self-test exit code {proc.ExitCode}: {stderr}");
+            Assert.False(string.IsNullOrWhiteSpace(stdout), $"self-test produced empty stdout. stderr: {stderr}");
+
+            var obj = JsonNode.Parse(stdout)!.AsObject();
+            string? status = obj["status"]?.GetValue<string>();
+            Assert.True(status is "ok" or "error", $"Unexpected status '{status}'.");
+            Assert.Equal(proc.ExitCode == 0 ? "ok" : "error", status);
+
+            Assert.Equal(40, obj["inputStructBytes"]?.GetValue<int>());
+
+            // Assert every probe field has valid boolean/array/string types without assuming
+            // optional hardware, OCR packs, or Node.js must exist on every CI runner.
+            _ = AssertIsBoolean(obj, "wgcSupported");
+            _ = AssertIsBoolean(obj, "wgcDeviceReady");
+            bool ocrAvailable = AssertIsBoolean(obj, "ocrAvailable");
+            _ = AssertIsBoolean(obj, "koreanOcrAvailable");
+            _ = AssertIsBoolean(obj, "uiaAvailable");
+            bool nodeReplAvailable = AssertIsBoolean(obj, "nodeReplAvailable");
+            _ = AssertIsBoolean(obj, "desktopLocked");
+
+            var availLangs = obj["availableOcrLanguages"]?.AsArray();
+            Assert.NotNull(availLangs);
+            foreach (var langNode in availLangs!)
+            {
+                string? tag = langNode?.GetValue<string>();
+                Assert.False(string.IsNullOrWhiteSpace(tag));
+            }
+
+            if (ocrAvailable)
+            {
+                string? ocrLang = obj["ocrLanguage"]?.GetValue<string>();
+                Assert.False(string.IsNullOrWhiteSpace(ocrLang));
+            }
+
+            if (nodeReplAvailable)
+            {
+                string? nodeVer = obj["nodeVersion"]?.GetValue<string>();
+                string? permModel = obj["nodePermissionModel"]?.GetValue<string>();
+                Assert.False(string.IsNullOrWhiteSpace(nodeVer));
+                Assert.True(
+                    permModel is "--permission" or "--experimental-permission",
+                    $"Unexpected nodePermissionModel: '{permModel}'.");
+            }
+
+            if (status == "error")
+            {
+                var errs = obj["errors"]?.AsArray();
+                Assert.NotNull(errs);
+                Assert.NotEmpty(errs!);
+            }
+        }
+        finally
+        {
+            if (!proc.HasExited)
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { }
+            }
+        }
+    }
+
+    private static bool AssertIsBoolean(JsonObject obj, string key)
+    {
+        bool result = false;
+        Assert.True(obj.TryGetPropertyValue(key, out var node) && node is JsonValue val && val.TryGetValue(out result),
+            $"Expected boolean property '{key}' in self-test JSON.");
+        return result;
     }
 }

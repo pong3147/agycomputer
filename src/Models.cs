@@ -17,6 +17,8 @@ public sealed class WindowInfo
     [JsonPropertyName("isMinimized")] public bool IsMinimized { get; set; }
     [JsonPropertyName("isForeground")] public bool IsForeground { get; set; }
     [JsonPropertyName("ownerWindowId")] public long? OwnerWindowId { get; set; }
+    [JsonPropertyName("isElevated")] public bool IsElevated { get; set; }
+    [JsonPropertyName("isSystemOverlay")] public bool IsSystemOverlay { get; set; }
 }
 
 public sealed class AppInfo
@@ -44,6 +46,10 @@ public sealed class ScreenshotInfo
     [JsonPropertyName("zIndex")] public int ZIndex { get; set; }
     [JsonPropertyName("captureMethod")] public string CaptureMethod { get; set; } = "";
     [JsonPropertyName("isPopup")] public bool IsPopup { get; set; }
+    [JsonPropertyName("format")] public string Format { get; set; } = "png";
+    [JsonPropertyName("warnings")] public List<string>? Warnings { get; set; }
+    [JsonPropertyName("occludedFallback")] public bool OccludedFallback { get; set; }
+    [JsonPropertyName("screenCurtainActive")] public bool ScreenCurtainActive { get; set; }
     [JsonIgnore] public byte[]? ImageBytes { get; set; }
     [JsonIgnore] public byte[]? LosslessPngBytes { get; set; }
     [JsonIgnore] public string MimeType { get; set; } = "image/png";
@@ -68,6 +74,8 @@ public sealed class OcrLineInfo
     [JsonPropertyName("y")] public int Y { get; set; }
     [JsonPropertyName("width")] public int Width { get; set; }
     [JsonPropertyName("height")] public int Height { get; set; }
+    [JsonPropertyName("coordinateSpace")] public string? CoordinateSpace { get; set; }
+    [JsonPropertyName("screenshotId")] public string? ScreenshotId { get; set; }
 }
 
 public sealed class ScreenCurtainInfo
@@ -90,6 +98,8 @@ public sealed class WindowStateResult
     [JsonPropertyName("accessibility")] public AccessibilityInfo? Accessibility { get; set; }
     [JsonPropertyName("screenshots")] public List<ScreenshotInfo> Screenshots { get; set; } = new();
     [JsonPropertyName("ocr")] public List<OcrLineInfo>? Ocr { get; set; }
+    [JsonPropertyName("ocrLanguage")] public string? OcrLanguage { get; set; }
+    [JsonPropertyName("imeState")] public ImeStateInfo? ImeState { get; set; }
     [JsonPropertyName("screenCurtain")] public ScreenCurtainInfo? ScreenCurtain { get; set; }
     [JsonPropertyName("warnings")] public List<string>? Warnings { get; set; }
 }
@@ -123,19 +133,34 @@ public sealed class CachedElement
     public int RelHeight { get; set; }
     public bool IsEnabled { get; set; }
     public bool HasFocus { get; set; }
+    [JsonPropertyName("isPassword")] public bool IsPassword { get; set; }
+    [JsonPropertyName("isFocusable")] public bool IsFocusable { get; set; }
+    [JsonPropertyName("helpText")] public string? HelpText { get; set; }
+    [JsonPropertyName("rangeValue")] public string? RangeValue { get; set; }
+    [JsonPropertyName("isOffscreen")] public bool IsOffscreen { get; set; }
+    public bool IsReadOnly { get; set; }
+    public string? LocalizedControlType { get; set; }
+    public int LiveSetting { get; set; }
+    public bool IsDialog { get; set; }
     public List<string> Actions { get; set; } = new();
     public IUIAutomationElement? Element { get; set; }
     public int[]? RuntimeId { get; set; }
+    public DateTime CapturedAtUtc { get; set; } = DateTime.UtcNow;
 }
 
 public sealed class CachedScreenshot
 {
     public string Id { get; set; } = "";
     public long WindowId { get; set; }
+    public string? FilePath { get; set; }
     public int OriginX { get; set; }
     public int OriginY { get; set; }
+    public int? WindowOriginX { get; set; }
+    public int? WindowOriginY { get; set; }
     public int PhysicalWidth { get; set; }
     public int PhysicalHeight { get; set; }
+    public int WindowWidth { get; set; }
+    public int WindowHeight { get; set; }
     public int ImageWidth { get; set; }
     public int ImageHeight { get; set; }
     public double ScaleX { get; set; } = 1.0;
@@ -154,6 +179,8 @@ public sealed class WindowObservation
 {
     public string ObservationId { get; set; } = "";
     public long WindowId { get; set; }
+    public int Pid { get; set; }
+    public string ClassName { get; set; } = "";
     public int WindowOriginX { get; set; }
     public int WindowOriginY { get; set; }
     public Dictionary<int, CachedElement> Elements { get; set; } = new();

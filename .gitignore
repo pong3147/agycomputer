@@ -5,16 +5,22 @@ src/bin/
 src/obj/
 tests/*/bin/
 tests/*/obj/
+TestResults/
 *.pdb
 *.user
+*.trx
+*.coverage
 .vs/
+.bin_old_*/
 
 # Machine-local generated MCP config & sanitize files
 mcp_config.json
+mcp_config.json.bak
 .sanitize.local.md
 
 # Python cache & temp captures
 __pycache__/
+.pytest_cache/
 *.pyc
 *.pyo
 *.png

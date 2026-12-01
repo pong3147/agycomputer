@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -18,21 +19,34 @@ public sealed class JsEvalResult
 
 /// <summary>
 /// Manages a persistent Node.js JavaScript REPL worker (ChatGPT node_repl / cua_repl pattern)
-/// with live RPC bindings into ComputerUseService (globalThis.sky) and inline image emission.
+/// with OS/runtime permission isolation, VM realm hardening, Win32 Job Object lifecycle control,
+/// strict emit_image containment, and live RPC bindings into ComputerUseService (globalThis.sky).
 /// </summary>
 public sealed class JsReplHost : IDisposable
 {
+    internal const int MaxEmittedImagesPerEval = 6;
+    internal const long MaxEmitImageBytes = 10L * 1024 * 1024;
+    private const int MaxStderrTailLines = 100;
+    private const int MaxStderrLineChars = 2048;
+    private const int MaxKnownScreenshotPaths = SessionState.MaxCachedScreenshots * 2;
+
     private readonly ComputerUseService _svc;
     private readonly string _workerPath;
     private readonly SemaphoreSlim _evalLock = new(1, 1);
     private readonly object _stderrLock = new();
     private readonly Queue<string> _stderrTail = new();
-    private const int MaxStderrTailLines = 100;
+    private readonly object _knownPathsLock = new();
+    private readonly Dictionary<string, string> _knownScreenshotPaths = new(StringComparer.Ordinal);
+    private readonly Queue<string> _knownScreenshotOrder = new();
 
     private Process? _proc;
+    private IntPtr _jobHandle = IntPtr.Zero;
     private StreamWriter? _stdin;
     private StreamReader? _stdout;
     private int _evalSeq;
+
+    private static readonly SemaphoreSlim NodeProbeLock = new(1, 1);
+    private static volatile NodePermissionConfig? _cachedNodeConfig;
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -40,6 +54,71 @@ public sealed class JsReplHost : IDisposable
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
         WriteIndented = false
     };
+
+    private sealed record NodePermissionConfig(
+        string VersionString,
+        int Major,
+        int Minor,
+        string PermissionFlag,
+        bool SupportsAllowNet);
+
+    private static class JobObjectNative
+    {
+        internal const int JobObjectExtendedLimitInformation = 9;
+        internal const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct JOBOBJECT_BASIC_LIMIT_INFORMATION
+        {
+            public long PerProcessUserTimeLimit;
+            public long PerJobUserTimeLimit;
+            public uint LimitFlags;
+            public UIntPtr MinimumWorkingSetSize;
+            public UIntPtr MaximumWorkingSetSize;
+            public uint ActiveProcessLimit;
+            public UIntPtr Affinity;
+            public uint PriorityClass;
+            public uint SchedulingClass;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct IO_COUNTERS
+        {
+            public ulong ReadOperationCount;
+            public ulong WriteOperationCount;
+            public ulong OtherOperationCount;
+            public ulong ReadTransferCount;
+            public ulong WriteTransferCount;
+            public ulong OtherTransferCount;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        {
+            public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+            public IO_COUNTERS IoInfo;
+            public UIntPtr ProcessMemoryLimit;
+            public UIntPtr JobMemoryLimit;
+            public UIntPtr PeakProcessMemoryUsed;
+            public UIntPtr PeakJobMemoryUsed;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        internal static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string? lpName);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern bool SetInformationJobObject(
+            IntPtr hJob,
+            int infoType,
+            ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION lpJobObjectInfo,
+            uint cbJobObjectInfoLength);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern bool CloseHandle(IntPtr hObject);
+    }
 
     public JsReplHost(ComputerUseService svc) : this(svc, null)
     {
@@ -83,11 +162,169 @@ public sealed class JsReplHost : IDisposable
         }
     }
 
+    internal static string GetPermissionFlagForNodeVersion(int major, int minor)
+    {
+        if (major >= 24 || (major == 23 && minor >= 5) || (major == 22 && minor >= 13))
+            return "--permission";
+        if (major >= 20)
+            return "--experimental-permission";
+        throw new InvalidOperationException(
+            $"Node.js 20+ is required for hardened computer_js execution (detected v{major}.{minor}).");
+    }
+
+    internal static bool TryParseNodeVersion(string? rawVersion, out int major, out int minor)
+    {
+        major = 0;
+        minor = 0;
+        if (string.IsNullOrWhiteSpace(rawVersion)) return false;
+
+        string trimmed = rawVersion.Trim();
+        if (trimmed.StartsWith('v') || trimmed.StartsWith('V'))
+            trimmed = trimmed[1..];
+
+        string[] parts = trimmed.Split('.');
+        if (parts.Length < 2) return false;
+        return int.TryParse(parts[0], out major) && int.TryParse(parts[1], out minor);
+    }
+
+    private static async Task<(int ExitCode, string Stdout, string Stderr)> RunNodeProbeAsync(
+        string argument,
+        CancellationToken ct)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = "node",
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
+            CreateNoWindow = true
+        };
+        psi.ArgumentList.Add(argument);
+
+        using var proc = Process.Start(psi)
+            ?? throw new InvalidOperationException("Failed to start Node.js executable ('node') while probing permissions.");
+
+        using var timeoutCts = new CancellationTokenSource(5000);
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token, ct);
+
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync(linkedCts.Token);
+        var stderrTask = proc.StandardError.ReadToEndAsync(linkedCts.Token);
+
+        try
+        {
+            await proc.WaitForExitAsync(linkedCts.Token).ConfigureAwait(false);
+            string stdout = await stdoutTask.ConfigureAwait(false);
+            string stderr = await stderrTask.ConfigureAwait(false);
+            return (proc.ExitCode, stdout, stderr);
+        }
+        catch (OperationCanceledException)
+        {
+            try
+            {
+                if (!proc.HasExited)
+                    proc.Kill(entireProcessTree: true);
+            }
+            catch { }
+            if (ct.IsCancellationRequested) throw;
+            throw new InvalidOperationException($"Timed out probing 'node {argument}'.");
+        }
+    }
+
+    private static async Task<NodePermissionConfig> GetNodePermissionConfigAsync(CancellationToken ct)
+    {
+        var cached = _cachedNodeConfig;
+        if (cached != null) return cached;
+
+        await NodeProbeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            cached = _cachedNodeConfig;
+            if (cached != null) return cached;
+
+            var (verExit, verOut, verErr) = await RunNodeProbeAsync("-v", ct).ConfigureAwait(false);
+            if (verExit != 0 || !TryParseNodeVersion(verOut, out int major, out int minor))
+            {
+                throw new InvalidOperationException(
+                    $"Failed to detect Node.js version (exit={verExit}, stdout='{Truncate(verOut, 120)}', stderr='{Truncate(verErr, 200)}').");
+            }
+
+            string permissionFlag = GetPermissionFlagForNodeVersion(major, minor);
+            bool supportsAllowNet = false;
+            try
+            {
+                var (helpExit, helpOut, _) = await RunNodeProbeAsync("--help", ct).ConfigureAwait(false);
+                if (helpExit == 0 && helpOut.Contains("--allow-net", StringComparison.Ordinal))
+                    supportsAllowNet = true;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                supportsAllowNet = false;
+            }
+
+            var config = new NodePermissionConfig(verOut.Trim(), major, minor, permissionFlag, supportsAllowNet);
+            _cachedNodeConfig = config;
+            return config;
+        }
+        finally
+        {
+            NodeProbeLock.Release();
+        }
+    }
+
+    private static IntPtr TryAttachToKillOnCloseJob(Process proc)
+    {
+        IntPtr job = IntPtr.Zero;
+        try
+        {
+            job = JobObjectNative.CreateJobObjectW(IntPtr.Zero, null);
+            if (job == IntPtr.Zero) return IntPtr.Zero;
+
+            var info = new JobObjectNative.JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+            info.BasicLimitInformation.LimitFlags = JobObjectNative.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            uint len = (uint)Marshal.SizeOf<JobObjectNative.JOBOBJECT_EXTENDED_LIMIT_INFORMATION>();
+
+            if (!JobObjectNative.SetInformationJobObject(
+                    job,
+                    JobObjectNative.JobObjectExtendedLimitInformation,
+                    ref info,
+                    len))
+            {
+                JobObjectNative.CloseHandle(job);
+                return IntPtr.Zero;
+            }
+
+            if (!JobObjectNative.AssignProcessToJobObject(job, proc.Handle))
+            {
+                JobObjectNative.CloseHandle(job);
+                return IntPtr.Zero;
+            }
+
+            return job;
+        }
+        catch
+        {
+            if (job != IntPtr.Zero)
+            {
+                try { JobObjectNative.CloseHandle(job); } catch { }
+            }
+            return IntPtr.Zero;
+        }
+    }
+
     private void AppendStderrLine(string line)
     {
+        string capped = line.Length > MaxStderrLineChars
+            ? line[..MaxStderrLineChars] + "..."
+            : line;
         lock (_stderrLock)
         {
-            _stderrTail.Enqueue(line);
+            _stderrTail.Enqueue(capped);
             while (_stderrTail.Count > MaxStderrTailLines)
                 _stderrTail.Dequeue();
         }
@@ -109,6 +346,57 @@ public sealed class JsReplHost : IDisposable
         }
     }
 
+    private void RecordScreenshotInfo(ScreenshotInfo? info)
+    {
+        if (info == null || string.IsNullOrWhiteSpace(info.Id) || string.IsNullOrWhiteSpace(info.Path))
+            return;
+
+        string normalizedPath;
+        try
+        {
+            normalizedPath = Path.GetFullPath(info.Path);
+        }
+        catch
+        {
+            return;
+        }
+
+        lock (_knownPathsLock)
+        {
+            _knownScreenshotPaths[info.Id] = normalizedPath;
+            _knownScreenshotOrder.Enqueue(info.Id);
+            while (_knownScreenshotOrder.Count > MaxKnownScreenshotPaths)
+            {
+                string oldest = _knownScreenshotOrder.Dequeue();
+                _knownScreenshotPaths.Remove(oldest);
+            }
+        }
+    }
+
+    private void RecordScreenshots(IEnumerable<ScreenshotInfo>? screenshots)
+    {
+        if (screenshots == null) return;
+        foreach (var ss in screenshots)
+            RecordScreenshotInfo(ss);
+    }
+
+    private bool TryGetKnownScreenshotPath(string screenshotId, out string? path)
+    {
+        lock (_knownPathsLock)
+        {
+            return _knownScreenshotPaths.TryGetValue(screenshotId, out path);
+        }
+    }
+
+    private void ClearKnownScreenshotPaths()
+    {
+        lock (_knownPathsLock)
+        {
+            _knownScreenshotPaths.Clear();
+            _knownScreenshotOrder.Clear();
+        }
+    }
+
     private async Task EnsureStartedAsync(CancellationToken ct)
     {
         if (_proc != null && !_proc.HasExited) return;
@@ -116,12 +404,15 @@ public sealed class JsReplHost : IDisposable
         if (!File.Exists(_workerPath))
             throw new FileNotFoundException($"JS REPL worker script not found at '{_workerPath}'.");
 
+        var nodeConfig = await GetNodePermissionConfigAsync(ct).ConfigureAwait(false);
+        string replDir = Path.GetDirectoryName(_workerPath)
+            ?? throw new InvalidOperationException($"Unable to determine directory for JS REPL worker '{_workerPath}'.");
+
         ClearStderrTail();
 
         var psi = new ProcessStartInfo
         {
             FileName = "node",
-            Arguments = $"\"{_workerPath}\"",
             UseShellExecute = false,
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
@@ -132,7 +423,22 @@ public sealed class JsReplHost : IDisposable
             CreateNoWindow = true
         };
 
+        // Layer 1 defense-in-depth: Node OS/runtime permission model + V8 codegen lock.
+        // Grant ONLY read access to the exact worker directory; deny fs-write, child-process,
+        // worker-threads, FFI, addons, WASI, inspector, and (by default) network.
+        psi.ArgumentList.Add(nodeConfig.PermissionFlag);
+        psi.ArgumentList.Add($"--allow-fs-read={replDir}");
+        psi.ArgumentList.Add("--disallow-code-generation-from-strings");
+        if (nodeConfig.SupportsAllowNet &&
+            string.Equals(Environment.GetEnvironmentVariable("COMPUTER_JS_ALLOW_FETCH"), "1", StringComparison.Ordinal))
+        {
+            psi.ArgumentList.Add("--allow-net");
+        }
+        psi.ArgumentList.Add(_workerPath);
+
         _proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start Node.js worker process.");
+        _jobHandle = TryAttachToKillOnCloseJob(_proc);
+
         _proc.ErrorDataReceived += (_, e) =>
         {
             if (e.Data != null) AppendStderrLine(e.Data);
@@ -157,12 +463,40 @@ public sealed class JsReplHost : IDisposable
             if (ct.IsCancellationRequested) throw;
             throw new InvalidOperationException($"Node.js JS REPL timed out waiting for ready banner. {err}".Trim());
         }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+        {
+            string err = GetStderrTail();
+            Reset();
+            throw new InvalidOperationException($"Node.js JS REPL stdout failed during startup: {ex.Message}. {err}".Trim());
+        }
 
         if (readyLine == null)
         {
             string err = GetStderrTail();
             Reset();
             throw new InvalidOperationException($"Node.js JS REPL failed to initialize: {err}".Trim());
+        }
+
+        if (!IsValidReadyBanner(readyLine))
+        {
+            string err = GetStderrTail();
+            Reset();
+            throw new InvalidOperationException(
+                $"Node.js JS REPL emitted invalid startup banner '{Truncate(readyLine, 200)}'. {err}".Trim());
+        }
+    }
+
+    internal static bool IsValidReadyBanner(string? line)
+    {
+        if (string.IsNullOrWhiteSpace(line)) return false;
+        try
+        {
+            if (JsonNode.Parse(line) is not JsonObject obj) return false;
+            return string.Equals(TryGetString(obj, "type"), "ready", StringComparison.Ordinal);
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -174,11 +508,19 @@ public sealed class JsReplHost : IDisposable
                 _proc.Kill(entireProcessTree: true);
         }
         catch { }
+
+        if (_jobHandle != IntPtr.Zero)
+        {
+            try { JobObjectNative.CloseHandle(_jobHandle); } catch { }
+            _jobHandle = IntPtr.Zero;
+        }
+
         try { _proc?.Dispose(); } catch { }
         _proc = null;
         _stdin = null;
         _stdout = null;
         ClearStderrTail();
+        ClearKnownScreenshotPaths();
     }
 
     public async Task<JsEvalResult> EvalAsync(string code, int timeoutMs = 30000, CancellationToken ct = default)
@@ -191,17 +533,46 @@ public sealed class JsReplHost : IDisposable
             var outputs = new List<string>();
             var imagePaths = new List<string>();
 
+            using var timeoutCts = new CancellationTokenSource(Math.Clamp(timeoutMs, 1000, 120000));
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token, ct);
+
             var evalPayload = new JsonObject
             {
                 ["type"] = "eval",
                 ["id"] = evalId,
                 ["code"] = code
             };
-            await _stdin!.WriteLineAsync(evalPayload.ToJsonString(JsonOpts)).ConfigureAwait(false);
-            await _stdin.FlushAsync(ct).ConfigureAwait(false);
 
-            using var timeoutCts = new CancellationTokenSource(Math.Clamp(timeoutMs, 1000, 120000));
-            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token, ct);
+            try
+            {
+                await _stdin!.WriteLineAsync(evalPayload.ToJsonString(JsonOpts)).ConfigureAwait(false);
+                await _stdin.FlushAsync(linkedCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                Reset();
+                return new JsEvalResult
+                {
+                    Ok = false,
+                    Output = string.Join("\n", outputs),
+                    ImagePaths = imagePaths,
+                    Error = ct.IsCancellationRequested
+                        ? "JS cell cancelled while sending eval request. Worker was reset cleanly."
+                        : $"JS cell timed out after {timeoutMs}ms while sending eval request. Worker was reset cleanly."
+                };
+            }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+            {
+                string stderr = GetStderrTail();
+                Reset();
+                return new JsEvalResult
+                {
+                    Ok = false,
+                    Output = string.Join("\n", outputs),
+                    ImagePaths = imagePaths,
+                    Error = $"JS REPL worker stdin failed: {ex.Message}. {stderr}".Trim()
+                };
+            }
 
             while (true)
             {
@@ -223,6 +594,18 @@ public sealed class JsReplHost : IDisposable
                             : $"JS cell timed out after {timeoutMs}ms. Worker was reset cleanly."
                     };
                 }
+                catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+                {
+                    string stderr = GetStderrTail();
+                    Reset();
+                    return new JsEvalResult
+                    {
+                        Ok = false,
+                        Output = string.Join("\n", outputs),
+                        ImagePaths = imagePaths,
+                        Error = $"JS REPL worker stdout failed: {ex.Message}. {stderr}".Trim()
+                    };
+                }
 
                 if (line == null)
                 {
@@ -237,31 +620,49 @@ public sealed class JsReplHost : IDisposable
                     };
                 }
 
-                JsonNode? msg;
-                try { msg = JsonNode.Parse(line); }
-                catch { continue; }
-                if (msg == null) continue;
+                JsonObject? msgObj;
+                try
+                {
+                    msgObj = JsonNode.Parse(line) as JsonObject;
+                }
+                catch
+                {
+                    continue;
+                }
+                if (msgObj == null) continue;
 
-                string? type = msg["type"]?.GetValue<string>();
+                string? type = TryGetString(msgObj, "type");
                 if (type == "write")
                 {
-                    string txt = msg["text"]?.GetValue<string>() ?? "";
+                    string txt = TryGetString(msgObj, "text") ?? "";
                     outputs.Add(txt);
                 }
                 else if (type == "emit_image")
                 {
-                    string p = msg["path"]?.GetValue<string>() ?? "";
-                    if (!string.IsNullOrWhiteSpace(p) && File.Exists(p) && !imagePaths.Contains(p))
-                        imagePaths.Add(p);
+                    TryProcessEmitImage(msgObj, imagePaths, outputs);
                 }
                 else if (type == "rpc")
                 {
-                    int reqId = msg["reqId"]?.GetValue<int>() ?? 0;
-                    string method = msg["method"]?.GetValue<string>() ?? "";
-                    var rpcArgs = msg["args"]?.AsObject() ?? new JsonObject();
+                    int reqId = TryGetInt(msgObj, "reqId") ?? 0;
+                    string method = TryGetString(msgObj, "method") ?? "";
+
                     try
                     {
-                        await HandleRpcAsync(reqId, method, rpcArgs, linkedCts.Token).ConfigureAwait(false);
+                        if (!msgObj.TryGetPropertyValue("args", out var argsNode) || argsNode == null)
+                        {
+                            await HandleRpcAsync(reqId, method, new JsonObject(), linkedCts.Token).ConfigureAwait(false);
+                        }
+                        else if (argsNode is JsonObject rpcArgs)
+                        {
+                            await HandleRpcAsync(reqId, method, rpcArgs, linkedCts.Token).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            await SendRpcErrorAsync(
+                                reqId,
+                                $"Invalid RPC args for '{method}': expected a JSON object.",
+                                linkedCts.Token).ConfigureAwait(false);
+                        }
                     }
                     catch (OperationCanceledException)
                     {
@@ -276,16 +677,45 @@ public sealed class JsReplHost : IDisposable
                                 : $"JS cell timed out after {timeoutMs}ms during RPC '{method}'. Worker was reset cleanly."
                         };
                     }
+                    catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+                    {
+                        string stderr = GetStderrTail();
+                        Reset();
+                        return new JsEvalResult
+                        {
+                            Ok = false,
+                            Output = string.Join("\n", outputs),
+                            ImagePaths = imagePaths,
+                            Error = $"JS REPL worker IPC failed during RPC '{method}': {ex.Message}. {stderr}".Trim()
+                        };
+                    }
                 }
                 else if (type == "eval_result")
                 {
-                    bool ok = msg["ok"]?.GetValue<bool>() ?? false;
+                    int? returnedIntId = TryGetInt(msgObj, "id");
+                    string? returnedIdStr = returnedIntId?.ToString() ?? TryGetString(msgObj, "id");
+                    if (!string.Equals(returnedIdStr, evalId.ToString(), StringComparison.Ordinal))
+                    {
+                        if (returnedIntId.HasValue && returnedIntId.Value < evalId)
+                            continue;
+
+                        Reset();
+                        return new JsEvalResult
+                        {
+                            Ok = false,
+                            Output = string.Join("\n", outputs),
+                            ImagePaths = imagePaths,
+                            Error = $"JS REPL protocol desync: expected eval_result id {evalId}, received '{returnedIdStr ?? "null"}'. Worker was reset cleanly."
+                        };
+                    }
+
+                    bool ok = TryGetBool(msgObj, "ok") ?? false;
                     return new JsEvalResult
                     {
                         Ok = ok,
                         Output = string.Join("\n", outputs),
-                        Value = msg["value"]?.GetValue<string>(),
-                        Error = msg["error"]?.GetValue<string>(),
+                        Value = TryGetString(msgObj, "value"),
+                        Error = TryGetString(msgObj, "error"),
                         ImagePaths = imagePaths
                     };
                 }
@@ -295,6 +725,332 @@ public sealed class JsReplHost : IDisposable
         {
             _evalLock.Release();
         }
+    }
+
+    private void TryProcessEmitImage(JsonObject msgObj, List<string> imagePaths, List<string> outputs)
+    {
+        string? rawPath = TryGetString(msgObj, "path")?.Trim();
+        string? rawScreenshotId = (TryGetString(msgObj, "screenshot_id") ?? TryGetString(msgObj, "screenshotId"))?.Trim();
+
+        if (string.IsNullOrEmpty(rawPath) && string.IsNullOrEmpty(rawScreenshotId))
+            return;
+
+        string allowedDirPrefix = NormalizeDirectoryPrefix(ScreenCapture.TempDir);
+        string? candidateId = !string.IsNullOrEmpty(rawScreenshotId)
+            ? rawScreenshotId
+            : (IsBareScreenshotId(rawPath) ? rawPath : null);
+
+        string? validatedPath = null;
+        string? rejectReason = null;
+
+        CachedScreenshot? registered = !string.IsNullOrEmpty(candidateId)
+            ? _svc.State.GetScreenshot(candidateId)
+            : null;
+
+        if (registered != null)
+        {
+            string? resolved = ResolveRegisteredScreenshotPath(registered, allowedDirPrefix, out bool insideTempDir);
+            if (resolved == null)
+            {
+                rejectReason = $"Registered screenshot_id '{registered.Id}' has no accessible image file on disk.";
+            }
+            else if (!ValidateLocalImageFile(
+                         resolved,
+                         insideTempDir ? allowedDirPrefix : null,
+                         out validatedPath,
+                         out rejectReason))
+            {
+                validatedPath = null;
+            }
+        }
+        else if (!string.IsNullOrEmpty(rawPath))
+        {
+            if (!ValidateLocalImageFile(rawPath, allowedDirPrefix, out validatedPath, out rejectReason))
+                validatedPath = null;
+        }
+        else
+        {
+            rejectReason = $"Rejected unregistered screenshot_id '{rawScreenshotId}'.";
+        }
+
+        if (validatedPath == null)
+        {
+            outputs.Add($"[emitImage warning] {rejectReason ?? "Rejected invalid image target."}");
+            return;
+        }
+
+        if (imagePaths.Any(existing => string.Equals(existing, validatedPath, StringComparison.OrdinalIgnoreCase)))
+            return;
+
+        if (imagePaths.Count >= MaxEmittedImagesPerEval)
+        {
+            outputs.Add(
+                $"[emitImage warning] Maximum of {MaxEmittedImagesPerEval} emitted images per computer_js call reached; skipped '{Path.GetFileName(validatedPath)}'.");
+            return;
+        }
+
+        imagePaths.Add(validatedPath);
+    }
+
+    private string? ResolveRegisteredScreenshotPath(
+        CachedScreenshot registered,
+        string allowedTempDirPrefix,
+        out bool insideTempDir)
+    {
+        insideTempDir = true;
+
+        // 1. Check SessionState's recorded FilePath if available.
+        if (!string.IsNullOrWhiteSpace(registered.FilePath) &&
+            !IsUncOrDevicePath(registered.FilePath))
+        {
+            try
+            {
+                string full = Path.GetFullPath(registered.FilePath);
+                if (!IsUncOrDevicePath(full) && File.Exists(full))
+                {
+                    insideTempDir = full.StartsWith(allowedTempDirPrefix, StringComparison.OrdinalIgnoreCase);
+                    return full;
+                }
+            }
+            catch { }
+        }
+
+        // 2. Look up standard temp capture naming inside ScreenCapture.TempDir.
+        if (IsBareScreenshotId(registered.Id))
+        {
+            string[] exts = [".png", ".jpg", ".jpeg"];
+            foreach (string ext in exts)
+            {
+                string candidate = Path.Combine(allowedTempDirPrefix, registered.Id + ext);
+                if (File.Exists(candidate))
+                {
+                    insideTempDir = true;
+                    return candidate;
+                }
+            }
+        }
+
+        // 3. Fallback to trusted path recorded directly from our own sky.* RPC return values.
+        if (TryGetKnownScreenshotPath(registered.Id, out string? knownPath) &&
+            !string.IsNullOrWhiteSpace(knownPath) &&
+            !IsUncOrDevicePath(knownPath) &&
+            File.Exists(knownPath))
+        {
+            insideTempDir = knownPath.StartsWith(allowedTempDirPrefix, StringComparison.OrdinalIgnoreCase);
+            return knownPath;
+        }
+
+        return null;
+    }
+
+    internal static bool ValidateLocalImageFile(
+        string? rawPath,
+        string? requiredParentDirWithTrailingSep,
+        out string? fullPath,
+        out string? error)
+    {
+        fullPath = null;
+        error = null;
+
+        if (string.IsNullOrWhiteSpace(rawPath))
+        {
+            error = "Rejected empty image path.";
+            return false;
+        }
+
+        string trimmed = rawPath.Trim();
+        if (trimmed.Contains('\0'))
+        {
+            error = "Rejected image path containing NUL character.";
+            return false;
+        }
+
+        // Reject UNC / SMB / Windows device paths BEFORE any filesystem access (prevents SMB Net-NTLMv2 leaks).
+        if (IsUncOrDevicePath(trimmed))
+        {
+            error = "Rejected UNC or device image path.";
+            return false;
+        }
+
+        if (!IsDriveRootedLocalPath(trimmed))
+        {
+            error = "Rejected image path: must be a registered screenshot_id or an absolute local path inside the temp capture directory.";
+            return false;
+        }
+
+        string canonical;
+        try
+        {
+            canonical = Path.GetFullPath(trimmed);
+        }
+        catch (Exception ex)
+        {
+            error = $"Rejected invalid image path: {ex.Message}";
+            return false;
+        }
+
+        if (IsUncOrDevicePath(canonical) || canonical.IndexOf(':', 2) >= 0)
+        {
+            error = "Rejected UNC, device, or alternate-stream image path.";
+            return false;
+        }
+
+        if (!string.IsNullOrEmpty(requiredParentDirWithTrailingSep))
+        {
+            string normalizedParent = NormalizeDirectoryPrefix(requiredParentDirWithTrailingSep);
+            if (!canonical.StartsWith(normalizedParent, StringComparison.OrdinalIgnoreCase))
+            {
+                error = "Rejected image path outside the server temp capture directory.";
+                return false;
+            }
+        }
+
+        if (!File.Exists(canonical))
+        {
+            error = $"Rejected image path: file not found ('{Path.GetFileName(canonical)}').";
+            return false;
+        }
+
+        try
+        {
+            if (HasReparsePoint(canonical, requiredParentDirWithTrailingSep))
+            {
+                error = "Rejected image path: symlinks and reparse points are not allowed.";
+                return false;
+            }
+
+            using var fs = new FileStream(canonical, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (fs.Length <= 0)
+            {
+                error = "Rejected empty image file.";
+                return false;
+            }
+
+            if (fs.Length > MaxEmitImageBytes)
+            {
+                error = $"Rejected image file exceeding maximum allowed size of {MaxEmitImageBytes / (1024 * 1024)} MB.";
+                return false;
+            }
+
+            Span<byte> header = stackalloc byte[4];
+            int read = fs.Read(header);
+            bool isPng = read >= 4 && header[0] == 0x89 && header[1] == 0x50 && header[2] == 0x4E && header[3] == 0x47;
+            bool isJpeg = read >= 3 && header[0] == 0xFF && header[1] == 0xD8 && header[2] == 0xFF;
+            if (!isPng && !isJpeg)
+            {
+                error = "Rejected file: only valid PNG or JPEG images can be emitted.";
+                return false;
+            }
+        }
+        catch (Exception ex)
+        {
+            error = $"Rejected unreadable image file: {ex.Message}";
+            return false;
+        }
+
+        fullPath = canonical;
+        return true;
+    }
+
+    private static bool HasReparsePoint(string fullFilePath, string? boundaryDirWithTrailingSep)
+    {
+        var fileAttrs = File.GetAttributes(fullFilePath);
+        if ((fileAttrs & FileAttributes.ReparsePoint) != 0)
+            return true;
+
+        string? stopBoundary = !string.IsNullOrEmpty(boundaryDirWithTrailingSep)
+            ? NormalizeDirectoryPrefix(boundaryDirWithTrailingSep).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            : null;
+
+        string? dir = Path.GetDirectoryName(fullFilePath);
+        if (stopBoundary == null)
+        {
+            if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+            {
+                var dirAttrs = File.GetAttributes(dir);
+                if ((dirAttrs & FileAttributes.ReparsePoint) != 0)
+                    return true;
+            }
+            return false;
+        }
+
+        while (!string.IsNullOrEmpty(dir))
+        {
+            if (Directory.Exists(dir))
+            {
+                var dirAttrs = File.GetAttributes(dir);
+                if ((dirAttrs & FileAttributes.ReparsePoint) != 0)
+                    return true;
+            }
+
+            string normalizedDir = dir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (string.Equals(normalizedDir, stopBoundary, StringComparison.OrdinalIgnoreCase))
+                break;
+
+            if (!normalizedDir.StartsWith(stopBoundary + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                break;
+
+            string? parent = Path.GetDirectoryName(normalizedDir);
+            if (string.IsNullOrEmpty(parent) || string.Equals(parent, normalizedDir, StringComparison.OrdinalIgnoreCase))
+                break;
+            dir = parent;
+        }
+
+        return false;
+    }
+
+    private static bool IsUncOrDevicePath(string path)
+    {
+        if (path.StartsWith(@"\\", StringComparison.Ordinal) ||
+            path.StartsWith("//", StringComparison.Ordinal) ||
+            path.StartsWith(@"\?", StringComparison.Ordinal) ||
+            path.StartsWith(@"\.", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        if (Uri.TryCreate(path, UriKind.Absolute, out var uri) && uri.IsUnc)
+            return true;
+
+        return false;
+    }
+
+    private static bool IsDriveRootedLocalPath(string path)
+    {
+        return path.Length >= 3 &&
+               char.IsAsciiLetter(path[0]) &&
+               path[1] == ':' &&
+               (path[2] == '\\' || path[2] == '/');
+    }
+
+    private static bool IsBareScreenshotId(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        foreach (char ch in value)
+        {
+            if (!(char.IsLetterOrDigit(ch) || ch == '_' || ch == '-'))
+                return false;
+        }
+        return true;
+    }
+
+    private static string NormalizeDirectoryPrefix(string dir)
+    {
+        string full = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        return full + Path.DirectorySeparatorChar;
+    }
+
+    private async Task SendRpcErrorAsync(int reqId, string errorMessage, CancellationToken ct)
+    {
+        var reply = new JsonObject
+        {
+            ["type"] = "rpc_result",
+            ["reqId"] = reqId,
+            ["ok"] = false,
+            ["error"] = errorMessage
+        };
+        await _stdin!.WriteLineAsync(reply.ToJsonString(JsonOpts)).ConfigureAwait(false);
+        await _stdin.FlushAsync(ct).ConfigureAwait(false);
     }
 
     private async Task HandleRpcAsync(int reqId, string method, JsonObject args, CancellationToken ct)
@@ -340,13 +1096,17 @@ public sealed class JsReplHost : IDisposable
 
             case "launch_app":
             {
-                var (ok, launchMethod, wins) = _svc.Windows.LaunchApp(
-                    ReqStr(args, "app"), Str(args, "arguments"), Int(args, "wait_ms", 3000));
+                var (ok, launchMethod, wins) = await _svc.Windows.LaunchAppAsync(
+                    ReqStr(args, "app"), Str(args, "arguments"), Int(args, "wait_ms", 3000), ct).ConfigureAwait(false);
                 return new { launched = ok, launchMethod, windows = wins };
             }
 
             case "list_windows":
-                return _svc.Windows.ListWindows(Str(args, "query"), NullInt(args, "pid"), Bool(args, "include_minimized", true));
+                return _svc.Windows.ListWindows(
+                    Str(args, "query"),
+                    NullInt(args, "pid"),
+                    Bool(args, "include_minimized", true),
+                    Bool(args, "include_system_overlays", false));
 
             case "get_window":
                 return _svc.Windows.GetWindow(ReqLong(args, "window_id"));
@@ -355,7 +1115,8 @@ public sealed class JsReplHost : IDisposable
                 return _svc.Windows.ActivateWindow(ReqLong(args, "window_id"));
 
             case "get_window_state":
-                return await _svc.GetWindowStateAsync(
+            {
+                var stateRes = await _svc.GetWindowStateAsync(
                     windowId: NullLong(args, "window_id"),
                     includeScreenshot: Bool(args, "include_screenshot", true),
                     includeText: Bool(args, "include_text", true),
@@ -365,12 +1126,17 @@ public sealed class JsReplHost : IDisposable
                     maxWidth: Int(args, "max_width", 1440),
                     includePopups: Bool(args, "include_popups", true),
                     preferWgc: Bool(args, "prefer_wgc", true),
-                    format: Str(args, "format") ?? "png",
+                    format: Str(args, "format"),
                     quality: Int(args, "quality", 85),
-                    ct: ct).ConfigureAwait(false);
+                    ct: ct,
+                    ocrLanguage: Str(args, "ocr_lang")).ConfigureAwait(false);
+                RecordScreenshots(stateRes.Screenshots);
+                return stateRes;
+            }
 
             case "inspect_region":
-                return await _svc.InspectRegionAsync(
+            {
+                var regionRes = await _svc.InspectRegionAsync(
                     windowId: NullLong(args, "window_id"),
                     region: Str(args, "region"),
                     x: NullDbl(args, "x"),
@@ -380,12 +1146,17 @@ public sealed class JsReplHost : IDisposable
                     zoom: Dbl(args, "zoom", 2.0),
                     includeOcr: Bool(args, "include_ocr", true),
                     preferWgc: Bool(args, "prefer_wgc", true),
-                    format: Str(args, "format") ?? "png",
+                    format: Str(args, "format"),
                     quality: Int(args, "quality", 85),
-                    ct: ct).ConfigureAwait(false);
+                    ct: ct,
+                    ocrLanguage: Str(args, "ocr_lang")).ConfigureAwait(false);
+                RecordScreenshotInfo(regionRes.Screenshot);
+                return regionRes;
+            }
 
             case "click":
-                return await _svc.ClickAsync(
+            {
+                var actionRes = await _svc.ClickAsync(
                     windowId: NullLong(args, "window_id"),
                     elementIndex: NullInt(args, "element_index"),
                     x: NullDbl(args, "x"),
@@ -396,77 +1167,141 @@ public sealed class JsReplHost : IDisposable
                     modifiers: StrList(args, "modifiers"),
                     refresh: Str(args, "refresh") ?? "none",
                     settleMs: Int(args, "settle_ms", 180),
-                    ct: ct).ConfigureAwait(false);
+                    ct: ct,
+                    restoreFocus: Bool(args, "restore_focus", false)).ConfigureAwait(false);
+                RecordScreenshots(actionRes.RefreshedState?.Screenshots);
+                return actionRes;
+            }
 
             case "set_value":
-                return await _svc.SetValueAsync(
+            {
+                var actionRes = await _svc.SetValueAsync(
                     ReqLong(args, "window_id"), ReqInt(args, "element_index"), ReqStr(args, "value"),
-                    Str(args, "refresh") ?? "none", Int(args, "settle_ms", 180), ct).ConfigureAwait(false);
+                    Str(args, "refresh") ?? "none", Int(args, "settle_ms", 180), ct,
+                    sensitive: Bool(args, "sensitive", false),
+                    restoreFocus: Bool(args, "restore_focus", false)).ConfigureAwait(false);
+                RecordScreenshots(actionRes.RefreshedState?.Screenshots);
+                return actionRes;
+            }
 
             case "type_text":
-                return await _svc.TypeTextAsync(
+            {
+                var actionRes = await _svc.TypeTextAsync(
                     NullLong(args, "window_id"), ReqStr(args, "text"),
                     Str(args, "method") ?? "auto", Bool(args, "clear_first", false),
                     Bool(args, "press_enter", false), Str(args, "refresh") ?? "none",
-                    Int(args, "settle_ms", 180), ct).ConfigureAwait(false);
+                    Int(args, "settle_ms", 180), ct,
+                    sensitive: Bool(args, "sensitive", false),
+                    restoreFocus: Bool(args, "restore_focus", false)).ConfigureAwait(false);
+                RecordScreenshots(actionRes.RefreshedState?.Screenshots);
+                return actionRes;
+            }
 
             case "press_key":
-                return await _svc.PressKeyAsync(
+            {
+                var actionRes = await _svc.PressKeyAsync(
                     NullLong(args, "window_id"), Str(args, "key") ?? ReqStr(args, "keys"),
                     Int(args, "repeat", 1), Int(args, "hold_ms", 0), Bool(args, "scancode", false),
                     Int(args, "interval_ms", 45), Str(args, "refresh") ?? "none",
-                    Int(args, "settle_ms", 180), ct).ConfigureAwait(false);
+                    Int(args, "settle_ms", 180), ct,
+                    allowScreenReaderKeys: Bool(args, "allow_screen_reader_keys", false),
+                    restoreFocus: Bool(args, "restore_focus", false)).ConfigureAwait(false);
+                RecordScreenshots(actionRes.RefreshedState?.Screenshots);
+                return actionRes;
+            }
 
             case "hold_key":
-                return await _svc.HoldKeyAsync(
+            {
+                var actionRes = await _svc.HoldKeyAsync(
                     NullLong(args, "window_id"), ReqStr(args, "key"),
                     Int(args, "duration_ms", 500), Bool(args, "scancode", true),
-                    Str(args, "refresh") ?? "none", Int(args, "settle_ms", 150), ct).ConfigureAwait(false);
+                    Str(args, "refresh") ?? "none", Int(args, "settle_ms", 180), ct,
+                    allowScreenReaderKeys: Bool(args, "allow_screen_reader_keys", false),
+                    restoreFocus: Bool(args, "restore_focus", false)).ConfigureAwait(false);
+                RecordScreenshots(actionRes.RefreshedState?.Screenshots);
+                return actionRes;
+            }
 
             case "mouse_relative":
-                return await _svc.MouseRelativeAsync(
+            {
+                var actionRes = await _svc.MouseRelativeAsync(
                     NullLong(args, "window_id"), Int(args, "dx", 0), Int(args, "dy", 0),
                     Int(args, "steps", 12), Int(args, "duration_ms", 180),
-                    Str(args, "refresh") ?? "none", Int(args, "settle_ms", 150), ct).ConfigureAwait(false);
+                    Str(args, "refresh") ?? "none", Int(args, "settle_ms", 180), ct).ConfigureAwait(false);
+                RecordScreenshots(actionRes.RefreshedState?.Screenshots);
+                return actionRes;
+            }
 
             case "scroll":
-                return await _svc.ScrollAsync(
+            {
+                var actionRes = await _svc.ScrollAsync(
                     NullLong(args, "window_id"), Dbl(args, "x", 0), Dbl(args, "y", 0),
                     Int(args, "scroll_x", 0), Int(args, "scroll_y", 0),
                     Str(args, "screenshot_id"), Str(args, "refresh") ?? "none",
                     Int(args, "settle_ms", 180), ct).ConfigureAwait(false);
+                RecordScreenshots(actionRes.RefreshedState?.Screenshots);
+                return actionRes;
+            }
 
             case "drag":
-                return await _svc.DragAsync(
+            {
+                var actionRes = await _svc.DragAsync(
                     NullLong(args, "window_id"), Dbl(args, "from_x", 0), Dbl(args, "from_y", 0),
                     Dbl(args, "to_x", 0), Dbl(args, "to_y", 0),
                     Str(args, "screenshot_id"), Str(args, "button") ?? "left",
                     Int(args, "duration_ms", 280), Str(args, "refresh") ?? "none",
                     Int(args, "settle_ms", 180), ct).ConfigureAwait(false);
+                RecordScreenshots(actionRes.RefreshedState?.Screenshots);
+                return actionRes;
+            }
 
             case "secondary_action":
-                return await _svc.PerformSecondaryActionAsync(
+            {
+                var actionRes = await _svc.PerformSecondaryActionAsync(
                     ReqLong(args, "window_id"), ReqInt(args, "element_index"), ReqStr(args, "action"),
                     Str(args, "refresh") ?? "none", Int(args, "settle_ms", 180), ct).ConfigureAwait(false);
+                RecordScreenshots(actionRes.RefreshedState?.Screenshots);
+                return actionRes;
+            }
 
             case "sequence":
             {
-                var steps = args["steps"]?.AsArray() ?? throw new ArgumentException("steps array required.");
-                return await _svc.ExecuteSequenceAsync(
+                if (!args.TryGetPropertyValue("steps", out var stepsNode) || stepsNode is not JsonArray steps)
+                    throw new ArgumentException("steps array required.");
+                var actionRes = await _svc.ExecuteSequenceAsync(
                     NullLong(args, "window_id"), steps, Bool(args, "scancode", true),
-                    Str(args, "refresh") ?? "none", Int(args, "settle_ms", 180), ct).ConfigureAwait(false);
+                    Str(args, "refresh") ?? "screenshot", Int(args, "settle_ms", 180), ct).ConfigureAwait(false);
+                RecordScreenshots(actionRes.RefreshedState?.Screenshots);
+                return actionRes;
             }
 
             case "screenshot":
+            {
+                var shot = _svc.Capture.CaptureDesktop(
+                    _svc.State, NullInt(args, "monitor_index"),
+                    Bool(args, "grid", false), Bool(args, "cursor", true),
+                    Int(args, "max_width", 1600), Str(args, "output_path"),
+                    Str(args, "format"), Int(args, "quality", 85));
+                RecordScreenshotInfo(shot);
                 return new
                 {
-                    screenshot = _svc.Capture.CaptureDesktop(
-                        _svc.State, NullInt(args, "monitor_index"),
-                        Bool(args, "grid", false), Bool(args, "cursor", true),
-                        Int(args, "max_width", 1600), Str(args, "output_path"),
-                        Str(args, "format") ?? "png", Int(args, "quality", 85)),
+                    screenshot = shot,
                     monitors = _svc.Capture.ListMonitors()
                 };
+            }
+
+            case "release_all_inputs":
+            {
+                bool commonMods = Bool(args, "release_common_modifiers", false);
+                var (keysReleased, mouseReleased) = _svc.Input.ReleaseAllHeldInputs(commonMods);
+                return new
+                {
+                    status = "ok",
+                    keysReleased,
+                    mouseButtonsReleased = mouseReleased,
+                    releasedCommonModifiers = commonMods
+                };
+            }
 
             case "wait":
                 return await _svc.WaitForAsync(
@@ -480,18 +1315,119 @@ public sealed class JsReplHost : IDisposable
         }
     }
 
-    private static string? Str(JsonObject o, string k) => o.TryGetPropertyValue(k, out var n) && n != null ? n.GetValue<string>() : null;
-    private static string ReqStr(JsonObject o, string k) => Str(o, k) ?? throw new ArgumentException($"Missing '{k}'");
-    private static bool Bool(JsonObject o, string k, bool d) => o.TryGetPropertyValue(k, out var n) && n != null ? n.GetValue<bool>() : d;
-    private static int Int(JsonObject o, string k, int d) => o.TryGetPropertyValue(k, out var n) && n != null ? Convert.ToInt32(n.GetValue<double>()) : d;
-    private static int ReqInt(JsonObject o, string k) => o.TryGetPropertyValue(k, out var n) && n != null ? Convert.ToInt32(n.GetValue<double>()) : throw new ArgumentException($"Missing '{k}'");
-    private static int? NullInt(JsonObject o, string k) => o.TryGetPropertyValue(k, out var n) && n != null ? Convert.ToInt32(n.GetValue<double>()) : null;
-    private static long ReqLong(JsonObject o, string k) => o.TryGetPropertyValue(k, out var n) && n != null ? Convert.ToInt64(n.GetValue<double>()) : throw new ArgumentException($"Missing '{k}'");
-    private static long? NullLong(JsonObject o, string k) => o.TryGetPropertyValue(k, out var n) && n != null ? Convert.ToInt64(n.GetValue<double>()) : null;
-    private static double Dbl(JsonObject o, string k, double d) => o.TryGetPropertyValue(k, out var n) && n != null ? n.GetValue<double>() : d;
-    private static double? NullDbl(JsonObject o, string k) => o.TryGetPropertyValue(k, out var n) && n != null ? n.GetValue<double>() : null;
-    private static List<string>? StrList(JsonObject o, string k) =>
-        o.TryGetPropertyValue(k, out var n) && n is JsonArray arr ? arr.Where(x => x != null).Select(x => x!.GetValue<string>()).ToList() : null;
+    private static string Truncate(string? value, int maxLen)
+    {
+        if (string.IsNullOrEmpty(value)) return "";
+        return value.Length <= maxLen ? value : value[..maxLen] + "...";
+    }
+
+    private static string? TryGetString(JsonObject o, string k)
+    {
+        if (!o.TryGetPropertyValue(k, out var node) || node is not JsonValue val)
+            return null;
+        return val.TryGetValue<string>(out var s) ? s : null;
+    }
+
+    private static int? TryGetInt(JsonObject o, string k)
+    {
+        if (!o.TryGetPropertyValue(k, out var node) || node is not JsonValue val)
+            return null;
+        if (val.TryGetValue<int>(out var i)) return i;
+        if (val.TryGetValue<long>(out var l) && l >= int.MinValue && l <= int.MaxValue) return (int)l;
+        if (val.TryGetValue<double>(out var d) && double.IsFinite(d) && d >= int.MinValue && d <= int.MaxValue)
+            return Convert.ToInt32(d);
+        return null;
+    }
+
+    private static bool? TryGetBool(JsonObject o, string k)
+    {
+        if (!o.TryGetPropertyValue(k, out var node) || node is not JsonValue val)
+            return null;
+        return val.TryGetValue<bool>(out var b) ? b : null;
+    }
+
+    private static string? Str(JsonObject o, string k)
+    {
+        if (!o.TryGetPropertyValue(k, out var node) || node == null) return null;
+        if (node is JsonValue val && val.TryGetValue<string>(out var s)) return s;
+        throw new ArgumentException($"Parameter '{k}' must be a string.");
+    }
+
+    private static string ReqStr(JsonObject o, string k) =>
+        Str(o, k) ?? throw new ArgumentException($"Missing '{k}'");
+
+    private static bool Bool(JsonObject o, string k, bool d)
+    {
+        if (!o.TryGetPropertyValue(k, out var node) || node == null) return d;
+        if (node is JsonValue val && val.TryGetValue<bool>(out var b)) return b;
+        throw new ArgumentException($"Parameter '{k}' must be a boolean.");
+    }
+
+    private static int Int(JsonObject o, string k, int d) => NullInt(o, k) ?? d;
+
+    private static int ReqInt(JsonObject o, string k) =>
+        NullInt(o, k) ?? throw new ArgumentException($"Missing '{k}'");
+
+    private static int? NullInt(JsonObject o, string k)
+    {
+        if (!o.TryGetPropertyValue(k, out var node) || node == null) return null;
+        if (node is JsonValue val)
+        {
+            if (val.TryGetValue<int>(out var i)) return i;
+            if (val.TryGetValue<long>(out var l) && l >= int.MinValue && l <= int.MaxValue) return (int)l;
+            if (val.TryGetValue<double>(out var d) && double.IsFinite(d) && d >= int.MinValue && d <= int.MaxValue)
+                return Convert.ToInt32(d);
+        }
+        throw new ArgumentException($"Parameter '{k}' must be an integer.");
+    }
+
+    private static long ReqLong(JsonObject o, string k) =>
+        NullLong(o, k) ?? throw new ArgumentException($"Missing '{k}'");
+
+    private static long? NullLong(JsonObject o, string k)
+    {
+        if (!o.TryGetPropertyValue(k, out var node) || node == null) return null;
+        if (node is JsonValue val)
+        {
+            if (val.TryGetValue<long>(out var l)) return l;
+            if (val.TryGetValue<int>(out var i)) return i;
+            if (val.TryGetValue<double>(out var d) && double.IsFinite(d) && d >= long.MinValue && d <= long.MaxValue)
+                return Convert.ToInt64(d);
+        }
+        throw new ArgumentException($"Parameter '{k}' must be an integer.");
+    }
+
+    private static double Dbl(JsonObject o, string k, double d) => NullDbl(o, k) ?? d;
+
+    private static double? NullDbl(JsonObject o, string k)
+    {
+        if (!o.TryGetPropertyValue(k, out var node) || node == null) return null;
+        if (node is JsonValue val)
+        {
+            if (val.TryGetValue<double>(out var d) && double.IsFinite(d)) return d;
+            if (val.TryGetValue<long>(out var l)) return l;
+            if (val.TryGetValue<int>(out var i)) return i;
+        }
+        throw new ArgumentException($"Parameter '{k}' must be a finite number.");
+    }
+
+    private static List<string>? StrList(JsonObject o, string k)
+    {
+        if (!o.TryGetPropertyValue(k, out var node) || node == null) return null;
+        if (node is not JsonArray arr)
+            throw new ArgumentException($"Parameter '{k}' must be an array of strings.");
+
+        var list = new List<string>(arr.Count);
+        foreach (var item in arr)
+        {
+            if (item == null) continue;
+            if (item is JsonValue val && val.TryGetValue<string>(out var s))
+                list.Add(s);
+            else
+                throw new ArgumentException($"Parameter '{k}' elements must be strings.");
+        }
+        return list;
+    }
 
     public void Dispose()
     {

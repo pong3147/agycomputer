@@ -2,148 +2,532 @@
 .SYNOPSIS
   Builds and installs the Antigravity Computer Use v3 plugin on Windows.
 .DESCRIPTION
-  Compiles src/ComputerUseServer.csproj (.NET 10 Windows), installs the plugin bundle
-  into ~/.gemini/config/plugins/computer-use (or a custom -TargetDir), generates a
-  machine-specific mcp_config.json, and runs a quick self-test.
+  Compiles src/ComputerUseServer.csproj (.NET 10 Windows) in an isolated temporary
+  staging directory, installs the plugin bundle into ~/.gemini/config/plugins/computer-use
+  (or a custom -TargetDir), preserves existing mcp_config.json custom env settings,
+  and runs a diagnostic self-test.
+.PARAMETER TargetDir
+  Destination directory for the installed plugin bundle. Defaults to
+  "$env:USERPROFILE\.gemini\config\plugins\computer-use". Must not be the
+  repository root, a subdirectory of it, or a parent directory of it.
+.PARAMETER StopRunning
+  Optional switch to stop running ComputerUseServer.exe or legacy server.py
+  processes belonging to TargetDir before swapping binaries.
 #>
 [CmdletBinding()]
 param(
-    [string]$TargetDir = (Join-Path $env:USERPROFILE ".gemini\config\plugins\computer-use")
+    [string]$TargetDir = (Join-Path $env:USERPROFILE ".gemini\config\plugins\computer-use"),
+    [switch]$StopRunning
 )
 
 $ErrorActionPreference = "Stop"
-$RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+
+function Normalize-CanonicalPath {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        throw "Path cannot be empty."
+    }
+    $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    $full = [System.IO.Path]::GetFullPath($resolved)
+    $root = [System.IO.Path]::GetPathRoot($full)
+    if ($full.Length -gt $root.Length) {
+        return $full.TrimEnd('\', '/')
+    }
+    return $full
+}
+
+function Assert-SafeTargetDir {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$CanonicalTarget,
+        [Parameter(Mandatory = $true)]
+        [string]$CanonicalRepo
+    )
+    $targetCmp = $CanonicalTarget.TrimEnd('\', '/')
+    $repoCmp = $CanonicalRepo.TrimEnd('\', '/')
+    $targetRootCmp = ([System.IO.Path]::GetPathRoot($CanonicalTarget)).TrimEnd('\', '/')
+
+    if ($targetCmp -ieq $targetRootCmp) {
+        throw "Refusing to install directly into drive root '$CanonicalTarget'. Pass a dedicated plugin directory via -TargetDir."
+    }
+    if ($targetCmp -ieq $repoCmp) {
+        throw "Refusing in-place install: -TargetDir ('$CanonicalTarget') is the same directory as the repository root ('$CanonicalRepo'). Choose a separate plugin directory (e.g. default ~/.gemini/config/plugins/computer-use)."
+    }
+    if ($targetCmp.StartsWith($repoCmp + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to install inside the repository: -TargetDir ('$CanonicalTarget') is a subdirectory of repository root ('$CanonicalRepo'). Choose a separate plugin directory."
+    }
+    if ($repoCmp.StartsWith($targetCmp + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to install into a parent directory of the repository: -TargetDir ('$CanonicalTarget') contains repository root ('$CanonicalRepo') and could clobber repository files."
+    }
+}
 
 function Resolve-DotNet10 {
     $candidates = New-Object System.Collections.Generic.List[string]
-    $cmd = Get-Command dotnet -ErrorAction SilentlyContinue
-    if ($cmd -and $cmd.Source -and (Test-Path $cmd.Source)) {
-        $candidates.Add($cmd.Source)
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+    $addCandidate = {
+        param([string]$p)
+        if (-not [string]::IsNullOrWhiteSpace($p) -and (Test-Path -LiteralPath $p)) {
+            $norm = [System.IO.Path]::GetFullPath($p)
+            if ($seen.Add($norm)) {
+                $candidates.Add($norm)
+            }
+        }
     }
-    $userDotNet = Join-Path $env:USERPROFILE ".dotnet\dotnet.exe"
-    if ((Test-Path $userDotNet) -and -not $candidates.Contains($userDotNet)) {
-        $candidates.Add($userDotNet)
+
+    # Prefer system Program Files dotnet first, then PATH, then user ~/.dotnet
+    if ($env:ProgramFiles) {
+        & $addCandidate (Join-Path $env:ProgramFiles "dotnet\dotnet.exe")
+    }
+    $cmd = Get-Command dotnet -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source) {
+        & $addCandidate $cmd.Source
+    }
+    if ($env:USERPROFILE) {
+        & $addCandidate (Join-Path $env:USERPROFILE ".dotnet\dotnet.exe")
     }
 
     foreach ($exe in $candidates) {
+        $prevEap = $ErrorActionPreference
         try {
+            $ErrorActionPreference = "Continue"
             $sdks = & $exe --list-sdks 2>$null
-            if ($sdks -match '(?m)^10\.') {
-                return $exe
-            }
-        } catch { }
+            $exitCode = $LASTEXITCODE
+        } catch {
+            $sdks = $null
+            $exitCode = 1
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+
+        if ($exitCode -eq 0 -and $sdks -and (($sdks -join "`n") -match '(?m)^10\.')) {
+            return $exe
+        }
     }
 
-    throw ".NET 10 SDK (net10.0-windows) was not found on PATH or in $env:USERPROFILE\.dotnet. Install .NET 10 SDK first."
+    throw ".NET 10 SDK (net10.0-windows) was not found in Program Files, PATH, or $env:USERPROFILE\.dotnet. Install .NET 10 SDK first (https://dotnet.microsoft.com/download/dotnet/10.0)."
 }
 
+function Test-NodePrerequisite {
+    $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+    if (-not $nodeCmd -or -not $nodeCmd.Source) {
+        Write-Warning "Node.js not found on PATH. Native MCP tools will work, but computer_js REPL requires Node.js 20+."
+        return
+    }
+
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        $nodeVerRaw = (& $nodeCmd.Source --version 2>$null)
+        $nodeExit = $LASTEXITCODE
+    } catch {
+        $nodeVerRaw = $null
+        $nodeExit = 1
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+
+    $nodeVer = if ($nodeVerRaw) { ($nodeVerRaw | Out-String).Trim() } else { "" }
+    if ($nodeExit -ne 0 -or -not ($nodeVer -match '^v?(\d+)\.')) {
+        Write-Warning "Could not determine Node.js version from '$($nodeCmd.Source)'. computer_js REPL requires Node.js 20+."
+        return
+    }
+
+    $major = [int]$Matches[1]
+    if ($major -lt 20) {
+        Write-Warning "Node.js $nodeVer detected, but computer_js REPL requires Node.js 20+. Please upgrade Node.js."
+    } else {
+        Write-Host "==> Using Node.js: $nodeVer ($($nodeCmd.Source))" -ForegroundColor DarkCyan
+    }
+}
+
+function Find-RunningServerProcesses {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$CanonicalTarget
+    )
+    $found = New-Object System.Collections.Generic.List[object]
+    $targetPrefix = $CanonicalTarget.TrimEnd('\', '/') + '\'
+    $targetExe = Join-Path (Join-Path $CanonicalTarget "bin") "ComputerUseServer.exe"
+    $targetServerPy = Join-Path $CanonicalTarget "server.py"
+
+    # Check running ComputerUseServer.exe processes
+    $csProcs = Get-Process -Name "ComputerUseServer" -ErrorAction SilentlyContinue
+    foreach ($p in $csProcs) {
+        $exePath = $null
+        try { $exePath = $p.MainModule.FileName } catch { }
+        $isTarget = $false
+        if ($exePath) {
+            try {
+                $normExe = [System.IO.Path]::GetFullPath($exePath)
+                $isTarget = ($normExe -ieq $targetExe) -or $normExe.StartsWith($targetPrefix, [System.StringComparison]::OrdinalIgnoreCase)
+            } catch { }
+        }
+        $found.Add([pscustomobject]@{
+            Id       = $p.Id
+            Name     = $p.ProcessName
+            Path     = $exePath
+            IsTarget = $isTarget
+        })
+    }
+
+    # Check legacy python server.py processes
+    try {
+        $pyProcs = Get-CimInstance -ClassName Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe' OR Name='py.exe'" -ErrorAction SilentlyContinue
+        foreach ($p in $pyProcs) {
+            $cmdLine = [string]$p.CommandLine
+            if (-not [string]::IsNullOrWhiteSpace($cmdLine) -and $cmdLine -match '(?i)server\.py\b') {
+                $isTarget = ($cmdLine.IndexOf($CanonicalTarget, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
+                            ($cmdLine.IndexOf($targetServerPy, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+                if ($isTarget) {
+                    $found.Add([pscustomobject]@{
+                        Id       = [int]$p.ProcessId
+                        Name     = [string]$p.Name
+                        Path     = $cmdLine
+                        IsTarget = $true
+                    })
+                }
+            }
+        }
+    } catch { }
+
+    return $found
+}
+
+function ConvertTo-OrderedHashtable {
+    param($InputObject)
+    $result = [ordered]@{}
+    if ($null -eq $InputObject) {
+        return $result
+    }
+    if ($InputObject -is [System.Collections.IDictionary]) {
+        foreach ($key in $InputObject.Keys) {
+            $result[[string]$key] = $InputObject[$key]
+        }
+        return $result
+    }
+    if ($InputObject -is [psobject]) {
+        foreach ($prop in $InputObject.PSObject.Properties) {
+            if ($prop.MemberType -in @("NoteProperty", "Property")) {
+                $result[$prop.Name] = $prop.Value
+            }
+        }
+    }
+    return $result
+}
+
+function Swap-StagedBinaries {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$StagingBinDir,
+        [Parameter(Mandatory = $true)]
+        [string]$CanonicalTarget
+    )
+    $binDir = [System.IO.Path]::GetFullPath((Join-Path $CanonicalTarget "bin"))
+    $binDirPrefix = $binDir.TrimEnd('\', '/') + '\'
+    $backupDir = [System.IO.Path]::GetFullPath((Join-Path $CanonicalTarget (".bin_old_" + [DateTime]::UtcNow.ToString("yyyyMMddHHmmss") + "_" + [Guid]::NewGuid().ToString("N").Substring(0, 6))))
+    $movedPairs = New-Object System.Collections.Generic.List[object]
+    $movedLocked = $false
+
+    if (Test-Path -LiteralPath $binDir) {
+        $existingFiles = @(Get-ChildItem -LiteralPath $binDir -Recurse -File -ErrorAction Stop)
+        if ($existingFiles.Count -gt 0) {
+            New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+            try {
+                foreach ($f in $existingFiles) {
+                    $fullSrc = [System.IO.Path]::GetFullPath($f.FullName)
+                    if (-not $fullSrc.StartsWith($binDirPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        throw "Unexpected file outside target bin directory: $fullSrc"
+                    }
+                    $rel = $fullSrc.Substring($binDirPrefix.Length)
+                    $destPath = [System.IO.Path]::GetFullPath((Join-Path $backupDir $rel))
+                    $destParent = Split-Path -Parent $destPath
+                    if (-not (Test-Path -LiteralPath $destParent)) {
+                        New-Item -ItemType Directory -Path $destParent -Force | Out-Null
+                    }
+                    Move-Item -LiteralPath $fullSrc -Destination $destPath -Force -ErrorAction Stop
+                    $movedPairs.Add([pscustomobject]@{ Src = $fullSrc; Dst = $destPath })
+                }
+            } catch {
+                $moveErr = $_.Exception.Message
+                # Roll back moved files so TargetDir\bin remains completely intact on non-movable lock
+                for ($i = $movedPairs.Count - 1; $i -ge 0; $i--) {
+                    $pair = $movedPairs[$i]
+                    try {
+                        $srcParent = Split-Path -Parent $pair.Src
+                        if (-not (Test-Path -LiteralPath $srcParent)) {
+                            New-Item -ItemType Directory -Path $srcParent -Force | Out-Null
+                        }
+                        if (Test-Path -LiteralPath $pair.Dst) {
+                            Move-Item -LiteralPath $pair.Dst -Destination $pair.Src -Force -ErrorAction SilentlyContinue
+                        }
+                    } catch { }
+                }
+                Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+                throw "Cannot replace locked file in '$binDir' ($moveErr). Close Antigravity (or re-run with -StopRunning), then re-run install.ps1."
+            }
+
+            # Remove empty subdirectories left in binDir before copying staged files
+            Get-ChildItem -LiteralPath $binDir -Recurse -Directory -ErrorAction SilentlyContinue |
+                Sort-Object { $_.FullName.Length } -Descending |
+                ForEach-Object {
+                    if (@(Get-ChildItem -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue).Count -eq 0) {
+                        Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+                    }
+                }
+        }
+    } else {
+        New-Item -ItemType Directory -Path $binDir -Force | Out-Null
+    }
+
+    # Copy staged build output into canonical binDir
+    $stagedPrefix = ([System.IO.Path]::GetFullPath($StagingBinDir)).TrimEnd('\', '/') + '\'
+    $stagedFiles = @(Get-ChildItem -LiteralPath $StagingBinDir -Recurse -File -ErrorAction Stop)
+    foreach ($sf in $stagedFiles) {
+        $fullStaged = [System.IO.Path]::GetFullPath($sf.FullName)
+        $rel = $fullStaged.Substring($stagedPrefix.Length)
+        $targetFile = [System.IO.Path]::GetFullPath((Join-Path $binDir $rel))
+        $targetParent = Split-Path -Parent $targetFile
+        if (-not (Test-Path -LiteralPath $targetParent)) {
+            New-Item -ItemType Directory -Path $targetParent -Force | Out-Null
+        }
+        Copy-Item -LiteralPath $fullStaged -Destination $targetFile -Force -ErrorAction Stop
+    }
+
+    # Clean up backup directory; if locked handles remain, keep it as .bin_old_* and report live swap
+    if (Test-Path -LiteralPath $backupDir) {
+        Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $backupDir) {
+            $movedLocked = $true
+        }
+    }
+
+    return $movedLocked
+}
+
+# 1. Canonicalize paths relative to $PWD BEFORE any file operations or Set-Location
+$RepoRoot = Normalize-CanonicalPath (Split-Path -Parent $MyInvocation.MyCommand.Path)
+$TargetDir = Normalize-CanonicalPath $TargetDir
+Assert-SafeTargetDir -CanonicalTarget $TargetDir -CanonicalRepo $RepoRoot
+
+# 2. Verify prerequisites before mutating anything
 $DotNetExe = Resolve-DotNet10
-$DotNetDir = Split-Path -Parent $DotNetExe
-$IsProgramFilesDotNet = $DotNetDir.TrimEnd('\') -ieq (Join-Path $env:ProgramFiles "dotnet").TrimEnd('\')
+$DotNetDir = Normalize-CanonicalPath (Split-Path -Parent $DotNetExe)
+$ProgramFilesDotNet = if ($env:ProgramFiles) { Normalize-CanonicalPath (Join-Path $env:ProgramFiles "dotnet") } else { "" }
+$IsProgramFilesDotNet = (-not [string]::IsNullOrEmpty($ProgramFilesDotNet)) -and ($DotNetDir -ieq $ProgramFilesDotNet)
 
 Write-Host "==> Installing Antigravity Computer Use v3 to: $TargetDir" -ForegroundColor Cyan
+Write-Host "==> Source repository: $RepoRoot" -ForegroundColor DarkCyan
 Write-Host "==> Using dotnet: $DotNetExe" -ForegroundColor DarkCyan
+Test-NodePrerequisite
 
-if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-    Write-Warning "Node.js not found on PATH. Native MCP tools will work, but computer_js REPL requires Node.js 20+."
-}
-
-New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
-
-# Clean up any leftover staging directories from previous live upgrades
-Get-ChildItem -Path $TargetDir -Directory -Filter ".bin_old_*" -ErrorAction SilentlyContinue | ForEach-Object {
-    Remove-Item -Path $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
-}
-
-# Copy bundle folders & files cleanly (excluding src/bin and src/obj)
-foreach ($folder in @("assets", "docs", "repl", "rules", "scripts", "skills", "src")) {
-    $srcPath = Join-Path $RepoRoot $folder
-    $dstPath = Join-Path $TargetDir $folder
-    if (Test-Path $srcPath) {
-        if (Test-Path $dstPath) {
-            Remove-Item -Path $dstPath -Recurse -Force
-        }
-        if ($folder -eq "src") {
-            New-Item -ItemType Directory -Path $dstPath -Force | Out-Null
-            Get-ChildItem $srcPath -File | Copy-Item -Destination $dstPath -Force
-        } else {
-            Copy-Item -Path $srcPath -Destination $dstPath -Recurse -Force
-        }
+$runningProcs = @(Find-RunningServerProcesses -CanonicalTarget $TargetDir)
+$hadRunningTarget = $false
+if ($runningProcs.Count -gt 0) {
+    $pidSummary = ($runningProcs | ForEach-Object { "$($_.Name) (PID $($_.Id))" }) -join ", "
+    $targetProcs = @($runningProcs | Where-Object { $_.IsTarget })
+    if ($targetProcs.Count -gt 0) {
+        $hadRunningTarget = $true
     }
-}
-
-foreach ($file in @("plugin.json", "README.md", "server.py", "LICENSE")) {
-    $srcFile = Join-Path $RepoRoot $file
-    if (Test-Path $srcFile) {
-        Copy-Item -Path $srcFile -Destination (Join-Path $TargetDir $file) -Force
-    }
-}
-
-# Prepare bin directory safely (handles files locked by an active MCP server process on Windows)
-$csproj = Join-Path $RepoRoot "src\ComputerUseServer.csproj"
-$binDir = Join-Path $TargetDir "bin"
-$movedLocked = $false
-$backupDir = Join-Path $TargetDir (".bin_old_" + [DateTime]::UtcNow.ToString("yyyyMMddHHmmss"))
-
-if (Test-Path $binDir) {
-    foreach ($f in (Get-ChildItem -Path $binDir -Recurse -File)) {
-        try {
-            Remove-Item -Path $f.FullName -Force -ErrorAction Stop
-        } catch {
+    if ($StopRunning -and $targetProcs.Count -gt 0) {
+        Write-Host "==> Stopping running server process(es) in TargetDir: $pidSummary" -ForegroundColor Yellow
+        foreach ($rp in $targetProcs) {
             try {
-                if (-not (Test-Path $backupDir)) {
-                    New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
-                }
-                $rel = $f.FullName.Substring($binDir.Length).TrimStart('\', '/')
-                $destPath = Join-Path $backupDir $rel
-                $destParent = Split-Path -Parent $destPath
-                if (-not (Test-Path $destParent)) {
-                    New-Item -ItemType Directory -Path $destParent -Force | Out-Null
-                }
-                Move-Item -Path $f.FullName -Destination $destPath -Force -ErrorAction Stop
-                $movedLocked = $true
+                Stop-Process -Id $rp.Id -Force -ErrorAction Stop
             } catch {
-                throw "Cannot replace locked file '$($f.FullName)'. Temporarily disable the 'computer-use' plugin in Antigravity Customizations, re-run install.ps1, then re-enable it."
+                Write-Warning "Failed to stop PID $($rp.Id): $($_.Exception.Message)"
             }
         }
+        Start-Sleep -Milliseconds 400
+    } else {
+        Write-Warning "Active ComputerUseServer / legacy server.py detected: $pidSummary. Locked binaries will be moved aside during upgrade; you MUST fully restart Antigravity afterwards to load the updated binary."
     }
 }
-New-Item -ItemType Directory -Path $binDir -Force | Out-Null
 
-Write-Host "==> Building ComputerUseServer.exe (Release)..." -ForegroundColor Cyan
+# 3. Build in an isolated temporary staging directory BEFORE touching TargetDir
+$srcDir = Join-Path $RepoRoot "src"
+$csproj = Join-Path $srcDir "ComputerUseServer.csproj"
+if (-not (Test-Path -LiteralPath $csproj)) {
+    throw "Project file not found: $csproj"
+}
+
+$stagingRoot = [System.IO.Path]::GetFullPath((Join-Path ([System.IO.Path]::GetTempPath()) ("agycomputer_stage_" + [Guid]::NewGuid().ToString("N"))))
+$stagingSrc = Join-Path $stagingRoot "src"
+$stagingBin = Join-Path $stagingRoot "bin"
 $prevDotNetRoot = $env:DOTNET_ROOT
+$movedLocked = $false
+
 try {
-    $env:DOTNET_ROOT = $DotNetDir
-    & $DotNetExe build $csproj -c Release -o $binDir --nologo
-    if ($LASTEXITCODE -ne 0) {
-        throw "dotnet build failed with exit code $LASTEXITCODE"
+    New-Item -ItemType Directory -Path $stagingSrc -Force | Out-Null
+    New-Item -ItemType Directory -Path $stagingBin -Force | Out-Null
+
+    # Copy only ComputerUseServer.csproj and *.cs (strictly excluding repo src\obj and src\bin)
+    # into staging so existing local build artifacts in src\obj\ never collide with MSBuild (CS0579).
+    Copy-Item -LiteralPath $csproj -Destination (Join-Path $stagingSrc "ComputerUseServer.csproj") -Force
+    Get-ChildItem -LiteralPath $srcDir -Filter "*.cs" -File -ErrorAction Stop | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $stagingSrc $_.Name) -Force
     }
 
-    # Write portable local mcp_config.json with forward slashes
-    $exeForward = (Join-Path $binDir "ComputerUseServer.exe") -replace '\\', '/'
+    $stagedCsproj = Join-Path $stagingSrc "ComputerUseServer.csproj"
+
+    Write-Host "==> Building ComputerUseServer.exe (Release) in temporary staging directory..." -ForegroundColor Cyan
+    $env:DOTNET_ROOT = $DotNetDir
+
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        & $DotNetExe build $stagedCsproj -c Release -o $stagingBin --nologo
+        $buildExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+
+    if ($buildExit -ne 0) {
+        throw "dotnet build failed with exit code $buildExit. Target directory '$TargetDir' was not modified."
+    }
+
+    $stagedExe = Join-Path $stagingBin "ComputerUseServer.exe"
+    if (-not (Test-Path -LiteralPath $stagedExe)) {
+        throw "Build succeeded but expected output '$stagedExe' was not produced."
+    }
+
+    # 4. Prepare TargetDir and opportunistically clean up old .bin_old_* backups
+    New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
+    Get-ChildItem -LiteralPath $TargetDir -Directory -Filter ".bin_old_*" -ErrorAction SilentlyContinue | ForEach-Object {
+        Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    # 5. Swap built binaries FIRST (rolls back cleanly if a non-movable lock is encountered)
+    $movedLocked = Swap-StagedBinaries -StagingBinDir $stagingBin -CanonicalTarget $TargetDir
+
+    # 6. Copy bundle directories & files cleanly without nesting (do not copy src/ at runtime)
+    foreach ($folder in @("assets", "docs", "repl", "rules", "scripts", "skills")) {
+        $srcPath = Join-Path $RepoRoot $folder
+        $dstPath = Join-Path $TargetDir $folder
+        if (Test-Path -LiteralPath $srcPath) {
+            if (Test-Path -LiteralPath $dstPath) {
+                Remove-Item -LiteralPath $dstPath -Recurse -Force
+            }
+            Copy-Item -LiteralPath $srcPath -Destination $dstPath -Recurse -Force
+        }
+    }
+
+    # Remove legacy copied src/ directory from older installs if present
+    $legacyTargetSrc = Join-Path $TargetDir "src"
+    if ((Test-Path -LiteralPath $legacyTargetSrc) -and (Test-Path -LiteralPath (Join-Path $legacyTargetSrc "ComputerUseServer.csproj"))) {
+        Remove-Item -LiteralPath $legacyTargetSrc -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    foreach ($file in @("plugin.json", "server.py", "LICENSE", "README.md")) {
+        $srcFile = Join-Path $RepoRoot $file
+        if (Test-Path -LiteralPath $srcFile) {
+            Copy-Item -LiteralPath $srcFile -Destination (Join-Path $TargetDir $file) -Force
+        }
+    }
+
+    # 7. Backup & merge mcp_config.json (preserve user custom env keys; write UTF-8 without BOM)
+    $binDir = [System.IO.Path]::GetFullPath((Join-Path $TargetDir "bin"))
+    $exePath = Join-Path $binDir "ComputerUseServer.exe"
+    $exeForward = $exePath -replace '\\', '/'
+    $mcpPath = Join-Path $TargetDir "mcp_config.json"
+
+    $existingMcpServers = [ordered]@{}
+    $preservedEnv = [ordered]@{}
+    if (Test-Path -LiteralPath $mcpPath) {
+        $bakPath = Join-Path $TargetDir "mcp_config.json.bak"
+        Copy-Item -LiteralPath $mcpPath -Destination $bakPath -Force
+        Write-Host "==> Backed up existing mcp_config.json to: $bakPath" -ForegroundColor DarkCyan
+        try {
+            $existingRaw = Get-Content -LiteralPath $mcpPath -Raw -Encoding UTF8
+            $existingJson = $existingRaw | ConvertFrom-Json
+            if ($existingJson -and $existingJson.PSObject.Properties["mcpServers"]) {
+                $existingMcpServers = ConvertTo-OrderedHashtable $existingJson.mcpServers
+                if ($existingMcpServers.Contains("computer-use-desktop")) {
+                    $oldEntry = ConvertTo-OrderedHashtable $existingMcpServers["computer-use-desktop"]
+                    if ($oldEntry.Contains("env") -and $null -ne $oldEntry["env"]) {
+                        $preservedEnv = ConvertTo-OrderedHashtable $oldEntry["env"]
+                    }
+                }
+            }
+        } catch {
+            Write-Warning "Existing mcp_config.json could not be parsed ($($_.Exception.Message)); backup kept at '$bakPath' and fresh config written."
+        }
+    }
+
+    if (-not $IsProgramFilesDotNet) {
+        $preservedEnv["DOTNET_ROOT"] = ($DotNetDir -replace '\\', '/')
+    }
+
     $serverEntry = [ordered]@{
         command = $exeForward
         args    = @("--mcp")
     }
-    if (-not $IsProgramFilesDotNet) {
-        $serverEntry["env"] = [ordered]@{
-            DOTNET_ROOT = ($DotNetDir -replace '\\', '/')
+    if ($preservedEnv.Count -gt 0) {
+        $serverEntry["env"] = $preservedEnv
+    }
+    $existingMcpServers["computer-use-desktop"] = $serverEntry
+
+    $mcpConfigObj = [ordered]@{
+        mcpServers = $existingMcpServers
+    }
+    $mcpConfigJson = $mcpConfigObj | ConvertTo-Json -Depth 10
+    [System.IO.File]::WriteAllText($mcpPath, $mcpConfigJson + "`n", (New-Object System.Text.UTF8Encoding($false)))
+
+    # 8. Run self-test and report explicit PASS/FAIL diagnostics
+    Write-Host "==> Running self-test..." -ForegroundColor Cyan
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        $selfTestLines = & $exePath self-test
+        $selfTestExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+
+    $selfTestText = ($selfTestLines -join "`n").Trim()
+    if (-not [string]::IsNullOrEmpty($selfTestText)) {
+        Write-Host $selfTestText
+    }
+
+    $parsedSelfTest = $null
+    try {
+        if (-not [string]::IsNullOrEmpty($selfTestText)) {
+            $parsedSelfTest = $selfTestText | ConvertFrom-Json
+        }
+    } catch { }
+
+    if ($null -ne $parsedSelfTest) {
+        $wgcOk = [bool]$parsedSelfTest.wgcSupported
+        $uiaOk = [bool]$parsedSelfTest.uiaAvailable
+        $ocrOk = [bool]$parsedSelfTest.ocrAvailable
+        $nodeOk = [bool]$parsedSelfTest.nodeReplAvailable
+        $ocrLang = [string]$parsedSelfTest.ocrLanguage
+
+        Write-Host ("==> Self-test probes: WGC={0}, UIA={1}, WindowsOCR={2} ({3}), NodeREPL={4}" -f `
+            $(if ($wgcOk) { "PASS" } else { "FAIL" }), `
+            $(if ($uiaOk) { "PASS" } else { "FAIL" }), `
+            $(if ($ocrOk) { "PASS" } else { "WARN" }), `
+            $(if ([string]::IsNullOrWhiteSpace($ocrLang)) { "none" } else { $ocrLang }), `
+            $(if ($nodeOk) { "PASS" } else { "WARN" })) -ForegroundColor $(if ($selfTestExit -eq 0 -and $wgcOk -and $uiaOk) { "Cyan" } else { "Yellow" })
+
+        if (-not $ocrOk) {
+            Write-Warning "Windows OCR pack is not available. For Korean/English OCR support, install the Windows OCR language pack in Windows Settings -> Time & language -> Language & region -> Language options (Korean / English)."
+        } elseif ($ocrLang -notmatch '(?i)^ko\b') {
+            Write-Host "Note: Active Windows OCR language is '$ocrLang'. If you read Korean UI/games, install the Korean OCR language pack in Windows Settings -> Time & language -> Language & region." -ForegroundColor DarkYellow
+        }
+        if (-not $nodeOk) {
+            Write-Warning "Node.js REPL probe did not pass. Native MCP tools work, but computer_js requires Node.js 20+ on PATH."
         }
     }
 
-    $mcpConfig = [ordered]@{
-        mcpServers = [ordered]@{
-            "computer-use-desktop" = $serverEntry
-        }
-    } | ConvertTo-Json -Depth 5
-
-    $mcpPath = Join-Path $TargetDir "mcp_config.json"
-    [System.IO.File]::WriteAllText($mcpPath, $mcpConfig + "`n", (New-Object System.Text.UTF8Encoding($false)))
-
-    Write-Host "==> Running self-test..." -ForegroundColor Cyan
-    & (Join-Path $binDir "ComputerUseServer.exe") self-test
-    if ($LASTEXITCODE -ne 0) {
-        throw "ComputerUseServer.exe self-test failed with exit code $LASTEXITCODE"
+    if ($selfTestExit -ne 0) {
+        Write-Host "==> Self-test FAILED (exit code $selfTestExit)." -ForegroundColor Red
+        throw "ComputerUseServer.exe self-test failed with exit code $selfTestExit"
+    } else {
+        Write-Host "==> Self-test PASSED (exit code 0)." -ForegroundColor Green
     }
 }
 finally {
@@ -152,9 +536,13 @@ finally {
     } else {
         $env:DOTNET_ROOT = $prevDotNetRoot
     }
+    if (Test-Path -LiteralPath $stagingRoot) {
+        Remove-Item -LiteralPath $stagingRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
-if ($movedLocked) {
-    Write-Host "`nNote: An active MCP server was running during upgrade; toggle the 'computer-use' plugin off and back on in Antigravity Customizations to load the newly built binary." -ForegroundColor Yellow
+if ($movedLocked -or $hadRunningTarget) {
+    Write-Host "`nIMPORTANT: A running ComputerUseServer process was detected during upgrade (locked binaries moved to .bin_old_*)." -ForegroundColor Yellow
+    Write-Host "You MUST fully restart Antigravity (close all Antigravity windows and reopen it) to load the newly built binary." -ForegroundColor Yellow
 }
-Write-Host "`nDone! Restart or toggle the 'computer-use' plugin in Antigravity Customizations to load all 21 MCP tools." -ForegroundColor Green
+Write-Host "`nDone! Fully restart Antigravity to load all 22 MCP tools (starting a new chat alone will NOT reload the MCP server binary)." -ForegroundColor Green

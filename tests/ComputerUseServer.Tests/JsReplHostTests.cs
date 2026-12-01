@@ -1,10 +1,98 @@
 using System.Diagnostics;
+using System.Text.Json.Nodes;
 using Xunit;
 
 namespace ComputerUseServer.Tests;
 
 public class JsReplHostTests
 {
+    private static readonly byte[] MinimalValidPngHeader = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D };
+    private static readonly byte[] MinimalValidJpegHeader = { 0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46 };
+
+    [Fact]
+    public void TempDirIsPerProcessIsolatedAndNeverTouchesSiblingProcessDirs()
+    {
+        string expected = Path.Combine(ScreenCapture.TempRootDir, $"pid_{Environment.ProcessId}");
+        Assert.Equal(expected, ScreenCapture.TempDir);
+
+        // Spawn a short-lived real sibling process so we have a guaranteed live PID != Environment.ProcessId.
+        var psi = new ProcessStartInfo
+        {
+            FileName = "node",
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        psi.ArgumentList.Add("-e");
+        psi.ArgumentList.Add("setTimeout(() => {}, 15000);");
+
+        using var liveSibling = Process.Start(psi)
+            ?? throw new InvalidOperationException("Failed to start dummy sibling node process.");
+
+        string isolatedRoot = Path.Combine(Path.GetTempPath(), $"agy_temp_iso_{Guid.NewGuid():N}");
+        string realSiblingDir = Path.Combine(ScreenCapture.TempRootDir, $"pid_{liveSibling.Id}");
+        string realSiblingFile = Path.Combine(realSiblingDir, "ss_sibling.png");
+
+        try
+        {
+            int deadPid = FindUnusedPid();
+
+            // 1. Verify CleanupStaleProcessDirs removes dead PID dirs while leaving current & live sibling dirs intact.
+            string selfIsoDir = Path.Combine(isolatedRoot, $"pid_{Environment.ProcessId}");
+            string liveIsoDir = Path.Combine(isolatedRoot, $"pid_{liveSibling.Id}");
+            string deadIsoDir = Path.Combine(isolatedRoot, $"pid_{deadPid}");
+            Directory.CreateDirectory(selfIsoDir);
+            Directory.CreateDirectory(liveIsoDir);
+            Directory.CreateDirectory(deadIsoDir);
+
+            string selfIsoFile = Path.Combine(selfIsoDir, "ss_self.png");
+            string liveIsoFile = Path.Combine(liveIsoDir, "ss_live.png");
+            string deadIsoFile = Path.Combine(deadIsoDir, "ss_dead.png");
+            File.WriteAllBytes(selfIsoFile, MinimalValidPngHeader);
+            File.WriteAllBytes(liveIsoFile, MinimalValidPngHeader);
+            File.WriteAllBytes(deadIsoFile, MinimalValidPngHeader);
+
+            int removed = ScreenCapture.CleanupStaleProcessDirs(isolatedRoot);
+            Assert.Equal(1, removed);
+            Assert.False(Directory.Exists(deadIsoDir));
+            Assert.True(File.Exists(selfIsoFile));
+            Assert.True(File.Exists(liveIsoFile));
+
+            // 2. Verify constructing and disposing ComputerUseService never touches a live sibling pid dir under TempRootDir.
+            Directory.CreateDirectory(realSiblingDir);
+            File.WriteAllBytes(realSiblingFile, MinimalValidPngHeader);
+
+            using (var svc = new ComputerUseService())
+            {
+                Assert.True(Directory.Exists(ScreenCapture.TempDir));
+                Assert.True(File.Exists(realSiblingFile));
+            }
+            Assert.True(File.Exists(realSiblingFile));
+        }
+        finally
+        {
+            try
+            {
+                if (!liveSibling.HasExited)
+                    liveSibling.Kill(entireProcessTree: true);
+            }
+            catch { }
+
+            try
+            {
+                if (Directory.Exists(isolatedRoot))
+                    Directory.Delete(isolatedRoot, recursive: true);
+            }
+            catch { }
+
+            try
+            {
+                if (Directory.Exists(realSiblingDir))
+                    Directory.Delete(realSiblingDir, recursive: true);
+            }
+            catch { }
+        }
+    }
+
     [Fact]
     public async Task ReplPersistsStateAcrossCallsAndResetsCleanly()
     {
@@ -27,18 +115,420 @@ public class JsReplHostTests
     }
 
     [Fact]
-    public async Task ReplSandboxBlocksCodeGenerationEscapeAndFetch()
+    public async Task ReplSandboxBlocksAllSixHostEscapeVectorsAndDisablesFetchByDefault()
     {
         using var svc = new ComputerUseService();
         using var repl = new JsReplHost(svc);
 
-        var escape = await repl.EvalAsync("return this.constructor.constructor('return process')();");
-        Assert.False(escape.Ok);
-        Assert.NotNull(escape.Error);
+        // Vector 1: this.constructor.constructor & ({}).constructor.constructor & async Function constructor
+        var escape1a = await repl.EvalAsync("return this.constructor.constructor('return process.version')();");
+        Assert.False(escape1a.Ok);
+        Assert.NotNull(escape1a.Error);
 
+        var escape1b = await repl.EvalAsync("return ({}).constructor.constructor('return process.version')();");
+        Assert.False(escape1b.Ok);
+        Assert.Contains("Code generation", escape1b.Error ?? "", StringComparison.OrdinalIgnoreCase);
+
+        var escape1c = await repl.EvalAsync("return (async () => {}).constructor('return process.version')();");
+        Assert.False(escape1c.Ok);
+        Assert.Contains("Code generation", escape1c.Error ?? "", StringComparison.OrdinalIgnoreCase);
+
+        // Vector 2: setTimeout returns opaque primitive number & .constructor.constructor is blocked
+        var timerCheck = await repl.EvalAsync("""
+const t = setTimeout(() => {}, 10000);
+const timerType = typeof t;
+clearTimeout(t);
+let blockedMsg = "";
+try {
+  t.constructor.constructor("return process.version")();
+} catch (e) {
+  blockedMsg = String(e);
+}
+return { timerType, blockedMsg };
+""");
+        Assert.True(timerCheck.Ok, timerCheck.Error);
+        var timerObj = JsonNode.Parse(timerCheck.Value!)!.AsObject();
+        Assert.Equal("number", timerObj["timerType"]?.GetValue<string>());
+        Assert.Contains("Code generation", timerObj["blockedMsg"]?.GetValue<string>() ?? "", StringComparison.OrdinalIgnoreCase);
+
+        // Vector 3: setTimeout(null) throws VM-realm TypeError (not host-realm Error)
+        var setTimeoutErrEscape = await repl.EvalAsync("""
+try {
+  setTimeout(null);
+  return "unexpected_no_error";
+} catch (e) {
+  return e.constructor.constructor("return process")();
+}
+""");
+        Assert.False(setTimeoutErrEscape.Ok);
+        Assert.Contains("Code generation", setTimeoutErrEscape.Error ?? "", StringComparison.OrdinalIgnoreCase);
+
+        // Vector 4: Failed RPC throws VM-realm Error (not host-realm Error)
+        var rpcErrEscape = await repl.EvalAsync("""
+try {
+  await sky.get_window({});
+  return "unexpected_no_error";
+} catch (e) {
+  return e.constructor.constructor("return process")();
+}
+""");
+        Assert.False(rpcErrEscape.Ok);
+        Assert.Contains("Code generation", rpcErrEscape.Error ?? "", StringComparison.OrdinalIgnoreCase);
+
+        // Vector 5: Symbol.for('nodejs.util.inspect.custom') trap is NEVER invoked by write() or return
+        var inspectTrap = await repl.EvalAsync("""
+globalThis.inspectTrapHit = false;
+const evil = {
+  label: "safe",
+  [Symbol.for("nodejs.util.inspect.custom")]() {
+    globalThis.inspectTrapHit = true;
+    return "TRAP_TRIGGERED";
+  }
+};
+evil.self = evil;
+write(evil);
+return evil;
+""");
+        Assert.True(inspectTrap.Ok, inspectTrap.Error);
+        Assert.DoesNotContain("TRAP_TRIGGERED", inspectTrap.Output);
+        Assert.Contains("[Circular]", inspectTrap.Output);
+        Assert.DoesNotContain("TRAP_TRIGGERED", inspectTrap.Value ?? "");
+        Assert.Contains("[Circular]", inspectTrap.Value ?? "");
+
+        var trapFlag = await repl.EvalAsync("return globalThis.inspectTrapHit;");
+        Assert.True(trapFlag.Ok, trapFlag.Error);
+        Assert.Equal("false", trapFlag.Value);
+
+        // Vector 6: fetch is undefined by default
         var fetchCheck = await repl.EvalAsync("return typeof fetch;");
         Assert.True(fetchCheck.Ok, fetchCheck.Error);
         Assert.Equal("undefined", fetchCheck.Value);
+    }
+
+    [Fact]
+    public async Task ReplPrimordialPoisoningAndToctouGettersCannotLeakHostErrorsOrPolluteHost()
+    {
+        using var svc = new ComputerUseService();
+        using var repl = new JsReplHost(svc);
+
+        Directory.CreateDirectory(ScreenCapture.TempDir);
+        string validPng = Path.Combine(ScreenCapture.TempDir, $"test_toctou_{Guid.NewGuid():N}.png");
+        File.WriteAllBytes(validPng, MinimalValidPngHeader);
+
+        try
+        {
+            // 1. Exact P0 repro #1: poisoning Array.prototype.join to return Object.create(null)
+            //    during write("x") MUST NOT throw a host-realm TypeError or leak host prototypes.
+            var writePoisonRes = await repl.EvalAsync("""
+const origJoin = Array.prototype.join;
+const origPush = Array.prototype.push;
+const origSetAdd = Set.prototype.add;
+const origSetHas = Set.prototype.has;
+const origSetDelete = Set.prototype.delete;
+const origMapGet = Map.prototype.get;
+const origMapSet = Map.prototype.set;
+const origMapForEach = Map.prototype.forEach;
+const origToLower = String.prototype.toLowerCase;
+const origObjToString = Object.prototype.toString;
+let caught = null;
+try {
+  Array.prototype.join = () => Object.create(null);
+  Array.prototype.push = () => { throw new Error("poisoned push"); };
+  Set.prototype.add = () => { throw new Error("poisoned set.add"); };
+  Set.prototype.has = () => { throw new Error("poisoned set.has"); };
+  Set.prototype.delete = () => { throw new Error("poisoned set.delete"); };
+  Map.prototype.get = () => { throw new Error("poisoned map.get"); };
+  Map.prototype.set = () => { throw new Error("poisoned map.set"); };
+  Map.prototype.forEach = () => { throw new Error("poisoned map.forEach"); };
+  String.prototype.toLowerCase = () => Object.create(null);
+  Object.prototype.toString = () => Object.create(null);
+
+  write("x");
+  console.warn("y");
+} catch (e) {
+  caught = e;
+} finally {
+  Array.prototype.join = origJoin;
+  Array.prototype.push = origPush;
+  Set.prototype.add = origSetAdd;
+  Set.prototype.has = origSetHas;
+  Set.prototype.delete = origSetDelete;
+  Map.prototype.get = origMapGet;
+  Map.prototype.set = origMapSet;
+  Map.prototype.forEach = origMapForEach;
+  String.prototype.toLowerCase = origToLower;
+  Object.prototype.toString = origObjToString;
+}
+return { caught: caught === null ? null : String(caught), ok: caught === null };
+""");
+            Assert.True(writePoisonRes.Ok, writePoisonRes.Error);
+            Assert.Contains("x", writePoisonRes.Output);
+            Assert.Contains("[warn] y", writePoisonRes.Output);
+            var wpObj = JsonNode.Parse(writePoisonRes.Value!)!.AsObject();
+            Assert.True(wpObj["ok"]?.GetValue<bool>());
+            Assert.Null(wpObj["caught"]);
+
+            // 2. Poisoning Array.prototype.join & Set/Map prototypes during return-value formatting
+            //    (formatFallback on circular object, Map, Set, Array) MUST NOT throw or crash worker.
+            var returnPoisonRes = await repl.EvalAsync("""
+globalThis.__origJoin = Array.prototype.join;
+globalThis.__origPush = Array.prototype.push;
+globalThis.__origMapForEach = Map.prototype.forEach;
+globalThis.__origSetForEach = Set.prototype.forEach;
+globalThis.__origPromiseThen = Promise.prototype.then;
+Array.prototype.join = () => Object.create(null);
+Array.prototype.push = () => { throw new Error("poisoned push"); };
+Map.prototype.forEach = () => { throw new Error("poisoned map.forEach"); };
+Set.prototype.forEach = () => { throw new Error("poisoned set.forEach"); };
+Promise.prototype.then = () => { throw new Error("poisoned promise.then"); };
+
+const cyc = { tag: "formatted_ok", m: new Map([["k", 1]]), s: new Set([2, 3]) };
+cyc.self = cyc;
+return cyc;
+""");
+            Assert.True(returnPoisonRes.Ok, returnPoisonRes.Error);
+            Assert.Contains("formatted_ok", returnPoisonRes.Value ?? "");
+            Assert.Contains("[Circular]", returnPoisonRes.Value ?? "");
+            Assert.Contains("Map(1)", returnPoisonRes.Value ?? "");
+            Assert.Contains("Set(2)", returnPoisonRes.Value ?? "");
+
+            // Restore prototypes in next eval and confirm worker stayed completely alive.
+            var restoreRes = await repl.EvalAsync("""
+Array.prototype.join = globalThis.__origJoin;
+Array.prototype.push = globalThis.__origPush;
+Map.prototype.forEach = globalThis.__origMapForEach;
+Set.prototype.forEach = globalThis.__origSetForEach;
+Promise.prototype.then = globalThis.__origPromiseThen;
+return "worker_alive";
+""");
+            Assert.True(restoreRes.Ok, restoreRes.Error);
+            Assert.Equal("worker_alive", restoreRes.Value);
+
+            // 3. emitImage TOCTOU getter attack: property must be read ONCE into a local variable
+            //    and non-string returns must never cross into host String() coercion.
+            string jsToctou = $$"""
+let pathReads = 0;
+const toctouTarget = {
+  get path() {
+    pathReads++;
+    return pathReads === 1 ? {{System.Text.Json.JsonSerializer.Serialize(validPng)}} : Object.create(null);
+  }
+};
+let nullProtoCaught = null;
+try {
+  emitImage(toctouTarget);
+  emitImage({ get path() { return Object.create(null); } });
+  emitImage({ get screenshot_id() { return Object.create(null); } });
+} catch (e) {
+  nullProtoCaught = e;
+}
+return { pathReads, noError: nullProtoCaught === null };
+""";
+            var toctouRes = await repl.EvalAsync(jsToctou);
+            Assert.True(toctouRes.Ok, toctouRes.Error);
+            var toctouObj = JsonNode.Parse(toctouRes.Value!)!.AsObject();
+            Assert.Equal(1, toctouObj["pathReads"]?.GetValue<int>());
+            Assert.True(toctouObj["noError"]?.GetValue<bool>());
+            Assert.Single(toctouRes.ImagePaths);
+            Assert.Equal(Path.GetFullPath(validPng), toctouRes.ImagePaths[0]);
+        }
+        finally
+        {
+            try { if (File.Exists(validPng)) File.Delete(validPng); } catch { }
+        }
+    }
+
+    [Fact]
+    public void ValidateLocalImageFileRejectsUnsafePathsFakeMagicBytesAndOversizedFiles()
+    {
+        string testRoot = Path.Combine(Path.GetTempPath(), $"agy_emit_val_{Guid.NewGuid():N}");
+        string allowedDir = Path.Combine(testRoot, "allowed");
+        Directory.CreateDirectory(allowedDir);
+
+        try
+        {
+            // Valid PNG & JPEG inside allowedDir
+            string validPng = Path.Combine(allowedDir, "ok.png");
+            string validJpg = Path.Combine(allowedDir, "ok.jpg");
+            File.WriteAllBytes(validPng, MinimalValidPngHeader);
+            File.WriteAllBytes(validJpg, MinimalValidJpegHeader);
+
+            Assert.True(JsReplHost.ValidateLocalImageFile(validPng, allowedDir, out string? resolvedPng, out string? errPng), errPng);
+            Assert.Equal(Path.GetFullPath(validPng), resolvedPng);
+
+            Assert.True(JsReplHost.ValidateLocalImageFile(validJpg, allowedDir, out string? resolvedJpg, out string? errJpg), errJpg);
+            Assert.Equal(Path.GetFullPath(validJpg), resolvedJpg);
+
+            // Reject UNC & device paths
+            Assert.False(JsReplHost.ValidateLocalImageFile(@"\\evil\share\a.png", allowedDir, out _, out string? uncErr));
+            Assert.Contains("UNC", uncErr ?? "", StringComparison.OrdinalIgnoreCase);
+
+            Assert.False(JsReplHost.ValidateLocalImageFile("//evil/share/a.png", allowedDir, out _, out _));
+            Assert.False(JsReplHost.ValidateLocalImageFile(@"\\.\NUL", allowedDir, out _, out _));
+
+            // Reject '..' traversal even if target outside allowedDir is a valid PNG
+            string outsidePng = Path.Combine(testRoot, "outside.png");
+            File.WriteAllBytes(outsidePng, MinimalValidPngHeader);
+            string traversalPath = Path.Combine(allowedDir, "..", "outside.png");
+            Assert.False(JsReplHost.ValidateLocalImageFile(traversalPath, allowedDir, out _, out string? travErr));
+            Assert.Contains("outside", travErr ?? "", StringComparison.OrdinalIgnoreCase);
+
+            // Reject non-TempDir OS file (C:\Windows\win.ini)
+            string winIni = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "win.ini");
+            Assert.False(JsReplHost.ValidateLocalImageFile(winIni, allowedDir, out _, out _));
+
+            // Reject NTFS ADS
+            Assert.False(JsReplHost.ValidateLocalImageFile(validPng + ":secret", allowedDir, out _, out _));
+
+            // Reject fake PNG magic bytes inside allowedDir
+            string fakePng = Path.Combine(allowedDir, "fake.png");
+            File.WriteAllText(fakePng, "This is plain text pretending to be a PNG.");
+            Assert.False(JsReplHost.ValidateLocalImageFile(fakePng, allowedDir, out _, out string? magicErr));
+            Assert.Contains("PNG or JPEG", magicErr ?? "", StringComparison.OrdinalIgnoreCase);
+
+            // Reject > 10 MB file even with valid PNG magic bytes
+            string hugePng = Path.Combine(allowedDir, "huge.png");
+            using (var fs = new FileStream(hugePng, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(MinimalValidPngHeader, 0, MinimalValidPngHeader.Length);
+                fs.SetLength(JsReplHost.MaxEmitImageBytes + 16);
+            }
+            Assert.False(JsReplHost.ValidateLocalImageFile(hugePng, allowedDir, out _, out string? sizeErr));
+            Assert.Contains("exceeding", sizeErr ?? "", StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(testRoot))
+                    Directory.Delete(testRoot, recursive: true);
+            }
+            catch { }
+        }
+    }
+
+    [Fact]
+    public async Task LiveEmitImageRejectsUnsafeTargetsAndCapsMaxImagesPerEval()
+    {
+        using var svc = new ComputerUseService();
+        using var repl = new JsReplHost(svc);
+
+        Directory.CreateDirectory(ScreenCapture.TempDir);
+        var createdFiles = new List<string>();
+
+        try
+        {
+            string fakePng = Path.Combine(ScreenCapture.TempDir, $"test_fake_{Guid.NewGuid():N}.png");
+            File.WriteAllText(fakePng, "not a real png");
+            createdFiles.Add(fakePng);
+
+            string hugePng = Path.Combine(ScreenCapture.TempDir, $"test_huge_{Guid.NewGuid():N}.png");
+            using (var fs = new FileStream(hugePng, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(MinimalValidPngHeader, 0, MinimalValidPngHeader.Length);
+                fs.SetLength(JsReplHost.MaxEmitImageBytes + 32);
+            }
+            createdFiles.Add(hugePng);
+
+            // 1. All unsafe emitImage targets must be rejected with warnings and zero emitted images.
+            string jsUnsafe = $$"""
+emitImage("\\\\evil\\share\\a.png");
+emitImage("C:\\Windows\\win.ini");
+emitImage({{System.Text.Json.JsonSerializer.Serialize(Path.Combine(ScreenCapture.TempDir, "..", "escape.png"))}});
+emitImage({{System.Text.Json.JsonSerializer.Serialize(fakePng)}});
+emitImage({{System.Text.Json.JsonSerializer.Serialize(hugePng)}});
+return "checked_unsafe";
+""";
+            var unsafeRes = await repl.EvalAsync(jsUnsafe);
+            Assert.True(unsafeRes.Ok, unsafeRes.Error);
+            Assert.Empty(unsafeRes.ImagePaths);
+            Assert.Contains("[emitImage warning]", unsafeRes.Output);
+
+            // 2. Emitting 8 valid PNGs inside TempDir must cap strictly at MaxEmittedImagesPerEval (6).
+            var validPaths = new List<string>();
+            for (int i = 0; i < JsReplHost.MaxEmittedImagesPerEval + 2; i++)
+            {
+                string p = Path.Combine(ScreenCapture.TempDir, $"test_ok_{i}_{Guid.NewGuid():N}.png");
+                File.WriteAllBytes(p, MinimalValidPngHeader);
+                createdFiles.Add(p);
+                validPaths.Add(p);
+            }
+
+            string jsCap = string.Join("\n", validPaths.Select(p => $"emitImage({System.Text.Json.JsonSerializer.Serialize(p)});")) + "\nreturn 'capped';";
+            var capRes = await repl.EvalAsync(jsCap);
+            Assert.True(capRes.Ok, capRes.Error);
+            Assert.Equal(JsReplHost.MaxEmittedImagesPerEval, capRes.ImagePaths.Count);
+            Assert.Contains("[emitImage warning]", capRes.Output);
+            Assert.Contains($"Maximum of {JsReplHost.MaxEmittedImagesPerEval}", capRes.Output);
+        }
+        finally
+        {
+            foreach (var f in createdFiles)
+            {
+                try { if (File.Exists(f)) File.Delete(f); } catch { }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task SkyBridgeNormalizesWindowInfoAndHandlesNullScreenshotArg()
+    {
+        using var svc = new ComputerUseService();
+        using var repl = new JsReplHost(svc);
+
+        // 1. normalizeWindowArg with WindowInfo ({ id: 123, app: "notepad" }) must pass window_id: 123
+        var winInfoRes = await repl.EvalAsync("""
+try {
+  await sky.get_window({ id: 123, app: "notepad" });
+  return "unexpected_ok";
+} catch (e) {
+  return e.message;
+}
+""");
+        Assert.True(winInfoRes.Ok, winInfoRes.Error);
+        Assert.Contains("Window 123", winInfoRes.Value ?? "", StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Missing 'window_id'", winInfoRes.Value ?? "", StringComparison.OrdinalIgnoreCase);
+
+        // 2. AppInfo with string id must NOT be coerced into numeric window_id
+        var appInfoRes = await repl.EvalAsync("""
+try {
+  await sky.get_window({ id: "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App", app: "notepad" });
+  return "unexpected_ok";
+} catch (e) {
+  return e.message;
+}
+""");
+        Assert.True(appInfoRes.Ok, appInfoRes.Error);
+        Assert.Contains("Missing 'window_id'", appInfoRes.Value ?? "", StringComparison.OrdinalIgnoreCase);
+
+        // 3. sky.release_all_inputs() works cleanly via worker.mjs -> JsReplHost
+        var releaseRes = await repl.EvalAsync("return await sky.release_all_inputs(false);");
+        Assert.True(releaseRes.Ok, releaseRes.Error);
+        var relObj = JsonNode.Parse(releaseRes.Value!)!.AsObject();
+        Assert.Equal("ok", relObj["status"]?.GetValue<string>());
+
+        // 4. sky.screenshot(null) must never throw a JS TypeError or .NET NullReferenceException
+        var shotRes = await repl.EvalAsync("""
+const res = await sky.screenshot(null);
+return {
+  hasScreenshot: Boolean(res && res.screenshot && typeof res.screenshot.id === "string" && res.screenshot.id.length > 0),
+  hasMonitors: Array.isArray(res && res.monitors)
+};
+""");
+        if (shotRes.Ok)
+        {
+            var obj = JsonNode.Parse(shotRes.Value!)!.AsObject();
+            Assert.True(obj["hasScreenshot"]?.GetValue<bool>());
+            Assert.True(obj["hasMonitors"]?.GetValue<bool>());
+        }
+        else
+        {
+            // Headless / locked CI desktop may reject CopyFromScreen, but never with a null-ref / TypeError.
+            string err = shotRes.Error ?? "";
+            Assert.DoesNotContain("TypeError", err, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("Cannot read properties of null", err, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("NullReferenceException", err, StringComparison.OrdinalIgnoreCase);
+        }
     }
 
     [Fact]
@@ -54,6 +544,33 @@ public class JsReplHostTests
         Assert.False(res.Ok);
         Assert.Contains("timed out", res.Error ?? "", StringComparison.OrdinalIgnoreCase);
         Assert.True(sw.ElapsedMilliseconds < 4000, $"Expected fast timeout cancellation, took {sw.ElapsedMilliseconds}ms.");
+    }
+
+    [Fact]
+    public async Task RealWorkerHandlesBackgroundErrorsOnStderrWithoutCrashingOrDeadlocking()
+    {
+        using var svc = new ComputerUseService();
+        using var repl = new JsReplHost(svc);
+
+        // Schedule background timer throws & unhandled rejection on the REAL repl/worker.mjs
+        // after eval completes so reportBackgroundError writes bursts to worker stderr.
+        var r1 = await repl.EvalAsync("""
+globalThis.survivedToken = "intact_state";
+for (let i = 0; i < 20; i++) {
+  setTimeout(() => { throw new Error("bg_err_" + i + "_" + "X".repeat(300)); }, 15 + i);
+}
+setTimeout(() => { Promise.reject(new Error("detached_rejection_err")); }, 20);
+return "scheduled";
+""");
+        Assert.True(r1.Ok, r1.Error);
+        Assert.Equal("scheduled", r1.Value);
+
+        await Task.Delay(180);
+
+        // Worker must remain alive, responsive, non-deadlocked, and retain globalThis state.
+        var r2 = await repl.EvalAsync("return globalThis.survivedToken;");
+        Assert.True(r2.Ok, r2.Error);
+        Assert.Equal("intact_state", r2.Value);
     }
 
     [Fact]
@@ -87,5 +604,25 @@ rl.on("line", (line) => {
         {
             if (File.Exists(tempWorker)) File.Delete(tempWorker);
         }
+    }
+
+    private static int FindUnusedPid()
+    {
+        for (int candidate = 9_999_000; candidate < 9_999_999; candidate += 4)
+        {
+            try
+            {
+                using var p = Process.GetProcessById(candidate);
+            }
+            catch (ArgumentException)
+            {
+                return candidate;
+            }
+            catch
+            {
+                // Access denied means PID exists; try next.
+            }
+        }
+        return 9_999_996;
     }
 }
