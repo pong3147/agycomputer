@@ -11,12 +11,12 @@ Built around the **Window2** architecture (`Windows.Graphics.Capture` + Windows 
 - **3-Tier Occluded-Safe Window Capture (`WGC` -> `PrintWindow` -> Occlusion-Gated Screen Fallback)**
   - Uses native **`Windows.Graphics.Capture` (WGC)** with `IsBorderRequired = false` (Windows 11 build `20348`+) and `IsCursorCaptureEnabled = false` to capture DirectX/Vulkan/OpenGL games, Electron, Chrome, WinUI 3, UWP, and Win32 windows **even when occluded**, without stealing focus or moving the cursor.
   - Guards Tier-3 `CopyFromScreen` against full occlusion and never falls back to `CopyFromScreen` under Screen Curtain.
-  - Captures owned transient popups/menus/dialogs (`include_popups`, sorted by `zIndex`), supports **PNG and JPEG (`format: "png" | "jpeg"`, `quality: 30..100`)** inline MCP `image/png` / `image/jpeg` blocks (magic-byte validated, up to 10 MB per image and 6 images per response), and provides DPI/scale-aware `screenshots[].id` coordinate mapping.
+  - Captures owned transient popups/menus/dialogs (`include_popups`, sorted by `zIndex`), defaults to token-efficient **JPEG (`format: "jpeg"`, `quality: 85`, `max_width: 1280`)** with lossless PNG opt-in (`format: "png"`), inline MCP `image/jpeg` / `image/png` blocks (magic-byte validated, up to 10 MB per image and 6 images per response), and DPI/scale-aware `screenshots[].id` coordinate mapping. OCR always runs on clean pre-annotation lossless pixels.
 - **Sense Reader & NVDA Screen Curtain Support (Strict Privacy)**
-  - Detects both **Sense Reader (`xvsrd.exe`, `Ctrl+Alt+\` toggle, `Insert+A` status)** and **NVDA (`nvda.exe` Magnification API curtain, `NVDA+Ctrl+Esc`)** and reports `screenCurtain` metadata across discovery and capture tools.
+  - Detects **Sense Reader (`xvsrd.exe`, `Ctrl+Alt+\` toggle, `Insert+A` status)** via its topmost privacy window and **NVDA (`nvda.exe`, `NVDA+Ctrl+Esc`)** non-intrusively via persisted `nvda.ini` settings (without invoking Windows Magnification API from an external process so NVDA's curtain never flashes or conflicts; note that a one-shot temporary `NVDA+Ctrl+Esc` session curtain not saved to `nvda.ini` is not statically detectable), reporting `screenCurtain` metadata across discovery and capture tools.
   - **Never disables or flashes the user's Screen Curtain.** Uses occluded-safe WGC/`PrintWindow` per-window capture and **UIA-first semantic interaction** (`computer_click` with `element_index`, `computer_set_value`, semantic `computer_secondary_action`) while blocking physical mouse clicks and mouse fallbacks under a blocking Screen Curtain.
 - **Windows UI Automation v3 (`CUIAutomation8` + Bounded `ControlViewWalker`)**
-  - Fast, bounded, indexed accessibility tree (`[0]`, `[1]`, `[2]`...) with live `RuntimeId` + 60-second TTL stale-element validation (no silent stale-coordinate fallback), HWND-isolated focus (`focusedElement`, `selectedElements`, `selectedText`, `documentText`), and rich accessibility properties (`RangeValue`, `HelpText`, `LiveSetting`, `IsOffscreen`, `IsDialog`, heading levels, alt text).
+  - Fast, bounded, indexed accessibility tree (`[0]`, `[1]`, `[2]`..., default `max_elements: 150`, `include_bounds: false` to keep token footprint compact) with live `RuntimeId` + 60-second TTL stale-element validation (no silent stale-coordinate fallback), HWND-isolated focus (`focusedElement`, `selectedElements`, `selectedText`, `documentText`), and rich accessibility properties (`RangeValue`, `HelpText`, `LiveSetting`, `IsOffscreen`, `IsDialog`, heading levels, alt text).
   - Supports UIA-first `computer_click` (`element_index`), clipboard-free `computer_set_value` (`ValuePattern`), native UIA patterns (`computer_secondary_action`: `Invoke`, `Expand`, `Collapse`, `Toggle`, `Select`, `AddToSelection`, `RemoveFromSelection`, `Scroll Up/Down/Left/Right`, `ScrollIntoView`, `Focus`, semantic `Raise`, `Increment`, `Decrement`), optional **`restore_focus`** to return focus to the user's previous window, and **`include_system_overlays`** on `computer_list_windows` to inspect Windows Toast notifications, Quick Settings, system tray, and untitled alert modals.
 - **Zoomed Region Inspection + Korean-Prioritized Built-in Windows OCR (`computer_inspect_region`)**
   - Crops any validated named preset (`dialog_bottom`, `subtitle`, `hud_top`, `minimap_tr`, `minimap_br`, `minimap_tl`, `minimap_bl`, `center`, etc.) or custom/normalized box at full physical resolution with aspect-preserving zoom (up to `2200px`).
@@ -29,11 +29,11 @@ Built around the **Window2** architecture (`Windows.Graphics.Capture` + Windows 
 - **Game-Ready `SendInput` Engine, Screen-Reader Key Guard & Recovery**
   - Hardware scan-code mode (`KEYEVENTF_SCANCODE`) for DirectInput / Raw Input / Unity / Unreal / Steam games, with proper extended Korean `hangul`/`hanja` scan codes and target-window `imeState` reporting.
   - Continuous key/chord holds (`computer_hold_key`), smooth 3D relative camera look (`computer_mouse_relative`), bounded multi-step combos (`computer_sequence`), UIPI elevated-window detection (`isElevated` / `UIPI_ELEVATED_TARGET`), verified foreground checks, and **`computer_release_all_inputs`** emergency stuck-input recovery (plus automatic release on cancellation/exit).
-  - **Screen-reader key guard:** blocks `Ctrl+Alt+\` (Sense Reader Screen Curtain toggle) and `Insert+*` / `CapsLock+*` chords unless `allow_screen_reader_keys: true` is explicitly passed.
+  - **Screen-reader key guard:** blocks `Ctrl+Alt+\` (Sense Reader Screen Curtain toggle) and `Insert+*` / `CapsLock+*` chords unless `allow_screen_reader_keys: true` is explicitly passed, while allowing the standard 2-key copy/paste chords `Ctrl+Insert` and `Shift+Insert`.
 - **Hardened Persistent Node.js JS REPL (`computer_js` / `computer_js_reset`)**
-  - Defense-in-depth isolation: launches Node.js with `--permission` (Node 22.13+/23.5+/24+) or `--experimental-permission` (Node 20.0–22.12/23.0–23.4), read-only FS scoped strictly to `repl/`, `--disallow-code-generation-from-strings`, strict primitive-only VM realm isolation (`codeGeneration: { strings: false, wasm: false }`), and a Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) for leak-free lifecycle cleanup.
-  - `emitImage()` containment allows only registered `screenshot_id`s or local PNG/JPEG files strictly inside the server's per-process temp capture directory (no UNC/device/ADS/symlinks, <= 10 MB each, <= 6 per response).
-  - `fetch` is **disabled by default** and enabled only when `COMPUTER_JS_ALLOW_FETCH=1` is explicitly configured in the server environment (`http:`/`https:` only).
+  - Defense-in-depth guardrail isolation: resolves `node.exe` strictly from absolute `PATH` entries (or an explicit `COMPUTER_JS_NODE` path, ignoring CWD) and launches Node.js with `--permission` (Node 22.13+/23.5+/24+) or `--experimental-permission` (Node 20.0–22.12/23.0–23.4), read-only FS scoped strictly to `repl/`, `--disallow-code-generation-from-strings`, `--experimental-vm-modules` with a VM-realm `importModuleDynamically` blocker (preventing dynamic `import()` realm leaks), randomized nonce-labeled cell wrapping, strict primitive-only VM realm isolation (`codeGeneration: { strings: false, wasm: false }`), and a Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) for leak-free lifecycle cleanup. Because `sky.*` has desktop GUI control, this sandbox specifically prevents JS code from directly writing files, spawning child processes, or making unconfigured network calls.
+  - `sky.*` capture helpers default to `emit: false` (opt in with `emit: true` or `emitImage()`) so multi-step loops never flood the context with intermediate screenshots; `emitImage()` containment allows only registered `screenshot_id`s or local PNG/JPEG files strictly inside the server's per-process temp capture directory (no UNC/device/ADS/symlinks, <= 10 MB each, <= 6 per response; OneDrive cloud placeholder reparse tags are supported consistently with `output_path`). Output and return values are capped at 16,000 and 12,000 chars with head/tail preservation and truncation warnings.
+  - `fetch` is **disabled by default** and enabled only when `COMPUTER_JS_ALLOW_FETCH=1` is explicitly configured in the server environment (`http:`/`https:` only, streaming 10 MB cap, redirect hop validation, and loopback/private/metadata IP blocking unless `COMPUTER_JS_ALLOW_PRIVATE_FETCH=1` is also set). Runtime-level network blocking (`--allow-net`) applies on Node 25+; on Node 20–24, `fetch` restriction relies on VM context omission and dynamic `import()` blocking rather than an OS/runtime network permission boundary.
 - **Screen-Reader-Friendly Visual Assistance & Web Routing**
   - Designed for blind/low-vision users (NVDA / Sense Reader / JAWS): concise 1–2 sentence core summaries + actionable options first, non-intrusive read-only observation, and practical safety guardrails.
   - Pairs naturally with **ego lite (`ego-browser`)** for logged-in web tasks and includes `scripts/cdp_helper.py` (Playwright CDP) with **iframe support (`frames`, `--frame`, `--all-frames`)**, `--timeout`, UTF-8 stdio handling, loopback endpoint protection, and browser-specific isolated profiles for certificate/security-module Chrome/Edge sites.
@@ -46,7 +46,7 @@ Built around the **Window2** architecture (`Windows.Graphics.Capture` + Windows 
 - **Build:** [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) (`net10.0-windows10.0.22621.0`).
 - **Windows OCR Language Pack (Recommended):** Install the Korean (`ko-KR`) and/or English Windows OCR language pack under **Windows Settings -> Time & language -> Language & region -> Language options**. `ComputerUseServer.exe self-test` checks `ocrAvailable`, `koreanOcrAvailable`, and `availableOcrLanguages` automatically.
 - **Optional:**
-  - **Node.js 20+** — required only for `computer_js` / `computer_js_reset` persistent JS REPL (Node 22.13+/24+ uses `--permission`; Node 20.0–22.12 uses `--experimental-permission`).
+  - **Node.js 20+** — required only for `computer_js` / `computer_js_reset` persistent JS REPL (Node 22.13+/24+ uses `--permission`; Node 20.0–22.12 uses `--experimental-permission`; Node 25+ adds runtime `--allow-net`; set `COMPUTER_JS_NODE` to pin a specific `node.exe` path).
   - **Python 3.10+ & `playwright`** — required only for `scripts/cdp_helper.py` (or the legacy `server.py` compatibility shim).
   - **ego lite (`ego-browser`)** — recommended companion browser for logged-in web tasks.
 
@@ -132,15 +132,17 @@ python -m unittest tests/test_cdp_helper.py
 ├── src/                      # .NET 10 C# native MCP server (WGC, UIA3, SendInput, OCR, JS REPL host)
 ├── repl/worker.mjs           # Permission-isolated Node.js VM worker exposing globalThis.sky & emitImage()
 ├── scripts/cdp_helper.py     # Optional Playwright CDP helper for Chrome/Edge (with iframe & privacy support)
-├── skills/computer-use/      # Antigravity agent skill (SKILL.md)
+├── skills/computer-use/      # Native Windows desktop, visual assistance & game skill (SKILL.md)
+├── skills/cdp-browser/       # Separate Playwright CDP skill for certificate/security-module Chrome/Edge (SKILL.md)
 ├── docs/                     # Tool API reference (api.md) and operational guidance (guidance.md)
-├── rules/AGENTS.md           # Always-on plugin precision, screen-reader UX, privacy, and safety rules
+├── rules/AGENTS.md           # Compact always-on routing, token-efficiency, screen-reader & safety rules
 ├── tests/                    # Automated tests (ComputerUseServer.Tests xUnit suite & test_cdp_helper.py)
 ├── assets/logo.svg           # Plugin icon
 ├── plugin.json               # Antigravity plugin manifest
 ├── mcp_config.example.json   # Portable MCP server config template
 ├── server.py                 # Legacy Python compatibility shim (Win32 Job Object lifecycle)
 ├── install.ps1               # Windows builder, atomic upgrader & Antigravity plugin installer
+├── ComputerUseServer.sln     # Root .NET solution enabling 'dotnet test' from repository root
 └── LICENSE                   # MIT License
 ```
 

@@ -413,4 +413,26 @@ public class InputEngineTests
         Assert.Equal(downs[0].U.ki.wScan, ups[1].U.ki.wScan);
         Assert.Equal(0, engine.HeldKeyCount);
     }
+
+    [Fact]
+    public void ScreenReaderKeyGuardAllowsStandardCtrlShiftInsertAndBlocksOtherInsertChords()
+    {
+        // Standard 2-key copy/paste chords allowed
+        Assert.Null(InputEngine.CheckScreenReaderKeyGuard(new (ushort, bool)[] { (0xA2, false), (0x2D, true) })); // Ctrl+Insert
+        Assert.Null(InputEngine.CheckScreenReaderKeyGuard(new (ushort, bool)[] { (0xA0, false), (0x2D, true) })); // Shift+Insert
+
+        // Reversed Insert-first or 3-key combinations still blocked
+        Assert.NotNull(InputEngine.CheckScreenReaderKeyGuard(new (ushort, bool)[] { (0x2D, true), (0xA2, false) })); // Insert+Ctrl
+        Assert.NotNull(InputEngine.CheckScreenReaderKeyGuard(new (ushort, bool)[] { (0x2D, true), (0xA0, false) })); // Insert+Shift
+        Assert.NotNull(InputEngine.CheckScreenReaderKeyGuard(new (ushort, bool)[] { (0xA2, false), (0xA0, false), (0x2D, true) })); // Ctrl+Shift+Insert
+        Assert.NotNull(InputEngine.CheckScreenReaderKeyGuard(new (ushort, bool)[] { (0x2D, true), (0xA2, false), (0x1B, false) })); // Insert+Ctrl+Esc
+    }
+
+    [Fact]
+    public void TypeTextRejectsInvalidMethodName()
+    {
+        using var engine = new InputEngine();
+        var ex = Assert.Throws<ArgumentException>(() => engine.TypeText("hello", method: "clipbord"));
+        Assert.Contains("Invalid typing method", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
 }

@@ -1,10 +1,18 @@
+import crypto from "node:crypto";
+import dns from "node:dns/promises";
+import net from "node:net";
 import readline from "node:readline";
 import vm from "node:vm";
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 
 const ALLOW_FETCH = process.env.COMPUTER_JS_ALLOW_FETCH === "1";
+const ALLOW_PRIVATE_FETCH = process.env.COMPUTER_JS_ALLOW_PRIVATE_FETCH === "1";
+const MAX_FETCH_BODY_BYTES = 10 * 1024 * 1024;
 const MAX_FETCH_BODY_CHARS = 10 * 1024 * 1024;
+const MAX_FETCH_REDIRECTS = 5;
+const MAX_EVAL_WRITE_BYTES = 512 * 1024;
+const MAX_ACTIVE_TIMERS = 256;
 const MAX_TIMER_MS = 2147483647;
 const MAX_STDERR_ERROR_CHARS = 2000;
 
@@ -21,7 +29,12 @@ const hostMathMin = Math.min;
 const hostMathFloor = Math.floor;
 
 const hostTimers = new Map();
+const hostTimerOwners = new Map();
+const hostRpcOwners = new Map();
+const abortedEvalIds = new Set();
 let activeEvalId = null;
+let evalWriteBytes = 0;
+let evalWriteLimitWarned = false;
 let stdinClosed = false;
 let vmBridge = null;
 
@@ -42,6 +55,8 @@ function exitCleanly() {
     clearTimeout(handle);
   }
   hostTimers.clear();
+  hostTimerOwners.clear();
+  hostRpcOwners.clear();
   process.exit(0);
 }
 
@@ -69,14 +84,16 @@ function safeHostErrorString(err) {
   }
 }
 
-function reportBackgroundError(kind, errorText) {
+function reportBackgroundError(kind, errorText, originEvalId) {
   try {
     const safeKind = typeof kind === "string" && kind.length > 0 ? kind : "Error";
     const safeText = typeof errorText === "string" && errorText.length > 0 ? errorText : "Unknown error";
-    if (activeEvalId !== null) {
+    const isForeignOrigin = originEvalId !== undefined && originEvalId !== activeEvalId;
+    if (!isForeignOrigin && activeEvalId !== null) {
       const id = activeEvalId;
       activeEvalId = null;
-      sendMsg(makeFrame({ type: "eval_result", id, ok: false, error: `${safeKind}: ${safeText}` }));
+      abortedEvalIds.add(id);
+      sendMsg(makeFrame({ type: "eval_result", id, ok: false, fatal: true, error: `${safeKind}: ${safeText}` }));
       return;
     }
     const truncated =
@@ -133,7 +150,39 @@ function reportEvalResult(id, ok, isUndefined, formattedValue, errorText) {
 function writeRaw(text) {
   try {
     if (typeof text !== "string") return;
-    sendMsg(makeFrame({ type: "write", text }));
+    if (evalWriteBytes >= MAX_EVAL_WRITE_BYTES) {
+      if (!evalWriteLimitWarned) {
+        evalWriteLimitWarned = true;
+        sendMsg(
+          makeFrame({
+            type: "write",
+            text: `[output truncated: exceeded ${MAX_EVAL_WRITE_BYTES} bytes per cell]`,
+          })
+        );
+      }
+      return;
+    }
+    const byteLen = Buffer.byteLength(text, "utf8");
+    const remaining = MAX_EVAL_WRITE_BYTES - evalWriteBytes;
+    if (byteLen <= remaining) {
+      evalWriteBytes += byteLen;
+      sendMsg(makeFrame({ type: "write", text }));
+    } else {
+      evalWriteBytes = MAX_EVAL_WRITE_BYTES;
+      const clipped = text.slice(0, hostMathMax(0, remaining));
+      if (clipped.length > 0) {
+        sendMsg(makeFrame({ type: "write", text: clipped }));
+      }
+      if (!evalWriteLimitWarned) {
+        evalWriteLimitWarned = true;
+        sendMsg(
+          makeFrame({
+            type: "write",
+            text: `[output truncated: exceeded ${MAX_EVAL_WRITE_BYTES} bytes per cell]`,
+          })
+        );
+      }
+    }
   } catch {
     // Never allow any host-realm exception to propagate into the VM.
   }
@@ -169,6 +218,7 @@ function sendRpcHost(reqId, method, argsJson) {
         args = {};
       }
     }
+    hostRpcOwners.set(reqId, activeEvalId);
     sendMsg(makeFrame({ type: "rpc", reqId, method, args }));
   } catch {
     // Never allow any host-realm exception to propagate into the VM.
@@ -184,13 +234,17 @@ function scheduleTimerHost(id, ms) {
     if (existing !== undefined) {
       clearTimeout(existing);
     }
+    const ownerEvalId = activeEvalId;
+    hostTimerOwners.set(id, ownerEvalId);
     const handle = setTimeout(() => {
       hostTimers.delete(id);
+      const timerOwner = hostTimerOwners.get(id);
+      hostTimerOwners.delete(id);
       if (vmBridge && typeof vmBridge.fireTimer === "function") {
         try {
-          vmBridge.fireTimer(id);
+          vmBridge.fireTimer(id, timerOwner);
         } catch (err) {
-          reportBackgroundError("uncaughtException", safeHostErrorString(err));
+          reportBackgroundError("uncaughtException", safeHostErrorString(err), timerOwner);
         }
       }
     }, clampedMs);
@@ -203,6 +257,7 @@ function scheduleTimerHost(id, ms) {
 function cancelTimerHost(id) {
   try {
     if (typeof id !== "number" || !hostNumberIsFinite(id)) return;
+    hostTimerOwners.delete(id);
     const handle = hostTimers.get(id);
     if (handle !== undefined) {
       hostTimers.delete(id);
@@ -211,6 +266,206 @@ function cancelTimerHost(id) {
   } catch {
     // Never allow any host-realm exception to propagate into the VM.
   }
+}
+
+function isPrivateOrReservedIpv4(ip) {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return true;
+  const nums = parts.map((p) => Number(p));
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  const [a, b, c] = nums;
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
+  if (a === 127) return true; // 127.0.0.0/8 (loopback)
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local & cloud metadata)
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24
+  if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15
+  if (a >= 224) return true; // multicast & reserved (224.0.0.0/4, 240.0.0.0/4)
+  return false;
+}
+
+function parseIpv6Hextets(ip) {
+  let addr = ip;
+  // Convert trailing embedded IPv4 (e.g. ::ffff:127.0.0.1 or 0:0:0:0:0:ffff:127.0.0.1) to 2 hextets
+  const lastColon = addr.lastIndexOf(":");
+  if (lastColon !== -1 && addr.slice(lastColon + 1).includes(".")) {
+    const v4Part = addr.slice(lastColon + 1);
+    if (net.isIP(v4Part) !== 4) return null;
+    const octets = v4Part.split(".").map((n) => Number(n));
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    addr = addr.slice(0, lastColon + 1) + hi + ":" + lo;
+  }
+
+  const dblIdx = addr.indexOf("::");
+  let groups;
+  if (dblIdx !== -1) {
+    if (addr.indexOf("::", dblIdx + 2) !== -1) return null;
+    const left = dblIdx === 0 ? [] : addr.slice(0, dblIdx).split(":");
+    const right = dblIdx + 2 === addr.length ? [] : addr.slice(dblIdx + 2).split(":");
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    groups = [...left, ...new Array(missing).fill("0"), ...right];
+  } else {
+    groups = addr.split(":");
+    if (groups.length !== 8) return null;
+  }
+
+  const out = new Array(8);
+  for (let i = 0; i < 8; i++) {
+    if (!/^[0-9a-f]{1,4}$/i.test(groups[i])) return null;
+    out[i] = parseInt(groups[i], 16);
+  }
+  return out;
+}
+
+function isPrivateOrReservedIp(rawIp) {
+  if (typeof rawIp !== "string" || rawIp.length === 0) return true;
+  const ip = rawIp.trim().toLowerCase().split("%")[0];
+  const ver = net.isIP(ip);
+  if (ver === 4) return isPrivateOrReservedIpv4(ip);
+  if (ver !== 6) return true;
+
+  const h = parseIpv6Hextets(ip);
+  if (!h) return true;
+
+  const allZero0to5 = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0;
+  // Unspecified :: and loopback ::1
+  if (allZero0to5 && h[6] === 0 && (h[7] === 0 || h[7] === 1)) return true;
+
+  const hextetsToIpv4 = (hi, lo) =>
+    `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+
+  // IPv4-mapped ::ffff:0:0/96 or deprecated IPv4-compatible ::/96
+  if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && (h[5] === 0xffff || h[5] === 0)) {
+    return isPrivateOrReservedIpv4(hextetsToIpv4(h[6], h[7]));
+  }
+  // SIIT ::ffff:0:0:0/96
+  if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0xffff && h[5] === 0) {
+    return isPrivateOrReservedIpv4(hextetsToIpv4(h[6], h[7]));
+  }
+  // NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48
+  if (h[0] === 0x0064 && h[1] === 0xff9b && ((h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) || h[2] === 1)) {
+    return true;
+  }
+  // Discard-Only 100::/64
+  if (h[0] === 0x0100 && h[1] === 0 && h[2] === 0 && h[3] === 0) return true;
+  // Documentation 2001:db8::/32
+  if (h[0] === 0x2001 && h[1] === 0x0db8) return true;
+  // ULA fc00::/7
+  if ((h[0] & 0xfe00) === 0xfc00) return true;
+  // Link-local fe80::/10
+  if ((h[0] & 0xffc0) === 0xfe80) return true;
+  // Multicast ff00::/8
+  if ((h[0] & 0xff00) === 0xff00) return true;
+
+  return false;
+}
+
+async function assertFetchUrlAllowed(urlObj) {
+  if (urlObj.protocol !== "http:" && urlObj.protocol !== "https:") {
+    throw new Error(`Unsupported URL protocol '${urlObj.protocol}'. Only http: and https: are allowed.`);
+  }
+  if (ALLOW_PRIVATE_FETCH) return;
+
+  let host = String(urlObj.hostname || "").trim().toLowerCase();
+  if (host.startsWith("[") && host.endsWith("]")) {
+    host = host.slice(1, -1);
+  }
+  host = host.replace(/\.+$/, "");
+  if (!host) {
+    throw new Error("Invalid URL: missing hostname.");
+  }
+
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal")
+  ) {
+    throw new Error(
+      `Blocked fetch to private/loopback host '${host}'. Set COMPUTER_JS_ALLOW_PRIVATE_FETCH=1 to opt in.`
+    );
+  }
+
+  if (net.isIP(host) !== 0) {
+    if (isPrivateOrReservedIp(host)) {
+      throw new Error(
+        `Blocked fetch to private/reserved IP '${host}'. Set COMPUTER_JS_ALLOW_PRIVATE_FETCH=1 to opt in.`
+      );
+    }
+    return;
+  }
+
+  let addrs;
+  try {
+    addrs = await dns.lookup(host, { all: true, verbatim: true });
+  } catch (err) {
+    throw new Error(`DNS lookup failed for '${host}': ${err && err.message ? err.message : String(err)}`);
+  }
+
+  if (!hostArrayIsArray(addrs) || addrs.length === 0) {
+    throw new Error(`DNS lookup returned no addresses for '${host}'.`);
+  }
+
+  for (const entry of addrs) {
+    if (isPrivateOrReservedIp(entry.address)) {
+      throw new Error(
+        `Blocked fetch to '${host}' resolving to private/reserved IP '${entry.address}'. Set COMPUTER_JS_ALLOW_PRIVATE_FETCH=1 to opt in.`
+      );
+    }
+  }
+}
+
+async function readResponseTextBounded(res, maxBytes) {
+  const contentLenRaw = res.headers && typeof res.headers.get === "function" ? res.headers.get("content-length") : null;
+  if (contentLenRaw !== null) {
+    const declared = Number(contentLenRaw);
+    if (hostNumberIsFinite(declared) && declared > maxBytes) {
+      try {
+        if (res.body && typeof res.body.cancel === "function") await res.body.cancel();
+      } catch {}
+      throw new Error(`Fetch response exceeded maximum allowed size (${maxBytes} bytes).`);
+    }
+  }
+
+  if (!res.body || typeof res.body.getReader !== "function") {
+    const txt = await res.text();
+    if (Buffer.byteLength(txt, "utf8") > maxBytes) {
+      throw new Error(`Fetch response exceeded maximum allowed size (${maxBytes} bytes).`);
+    }
+    return txt;
+  }
+
+  const reader = res.body.getReader();
+  const chunks = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          try {
+            await reader.cancel();
+          } catch {}
+          throw new Error(`Fetch response exceeded maximum allowed size (${maxBytes} bytes).`);
+        }
+        chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+      }
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {}
+  }
+
+  return Buffer.concat(chunks, totalBytes).toString("utf8");
 }
 
 function sendFetchHost(fetchId, urlStr, initJson) {
@@ -285,8 +540,56 @@ function sendFetchHost(fetchId, urlStr, initJson) {
 
     Promise.resolve()
       .then(async () => {
-        const res = await globalThis.fetch(parsedUrl.href, safeInit);
-        const bodyText = await res.text();
+        let currentUrl = parsedUrl;
+        let currentMethod = safeInit.method;
+        let currentHeaders = safeInit.headers ? hostObjectAssign(hostObjectCreate(null), safeInit.headers) : undefined;
+        let currentBody = safeInit.body;
+        let res = null;
+
+        for (let hop = 0; hop <= MAX_FETCH_REDIRECTS; hop++) {
+          await assertFetchUrlAllowed(currentUrl);
+          const hopInit = {
+            method: currentMethod,
+            signal: safeInit.signal,
+            redirect: "manual",
+          };
+          if (currentHeaders) hopInit.headers = currentHeaders;
+          if (currentBody !== undefined) hopInit.body = currentBody;
+
+          res = await globalThis.fetch(currentUrl.href, hopInit);
+          const status = Number(res.status);
+          const isRedirect = status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
+          if (!isRedirect) break;
+
+          const loc = res.headers && typeof res.headers.get === "function" ? res.headers.get("location") : null;
+          if (!loc) break;
+          if (hop === MAX_FETCH_REDIRECTS) {
+            throw new Error(`Fetch exceeded maximum redirect limit (${MAX_FETCH_REDIRECTS}).`);
+          }
+
+          try {
+            if (res.body && typeof res.body.cancel === "function") await res.body.cancel();
+          } catch {}
+
+          const nextUrl = new URL(loc, currentUrl);
+          if (nextUrl.origin !== currentUrl.origin && currentHeaders) {
+            const filtered = hostObjectCreate(null);
+            for (const [k, v] of hostObjectEntries(currentHeaders)) {
+              const lk = k.toLowerCase();
+              if (lk !== "authorization" && lk !== "cookie") {
+                filtered[k] = v;
+              }
+            }
+            currentHeaders = filtered;
+          }
+          if (status === 303 || ((status === 301 || status === 302) && currentMethod.toUpperCase() === "POST")) {
+            currentMethod = "GET";
+            currentBody = undefined;
+          }
+          currentUrl = nextUrl;
+        }
+
+        const bodyText = await readResponseTextBounded(res, MAX_FETCH_BODY_BYTES);
         if (bodyText.length > MAX_FETCH_BODY_CHARS) {
           throw new Error(`Fetch response exceeded maximum allowed size (${MAX_FETCH_BODY_CHARS} chars).`);
         }
@@ -299,7 +602,7 @@ function sendFetchHost(fetchId, urlStr, initJson) {
             ok: Boolean(res.ok),
             status: Number(res.status),
             statusText: String(res.statusText || ""),
-            url: String(res.url || parsedUrl.href),
+            url: String(res.url || currentUrl.href),
             headers,
             bodyText,
           })
@@ -797,9 +1100,13 @@ const bootstrapScript = new vm.Script(
   let nextTimerId = 1;
   const vmTimers = new VmMap();
 
+  const MAX_ACTIVE_TIMERS = 256;
   const vmSetTimeout = (fn, ms, ...args) => {
     if (typeof fn !== "function") {
       throw new VmTypeError('The "callback" argument must be of type function.');
+    }
+    if (vmTimers.size >= MAX_ACTIVE_TIMERS) {
+      throw new VmError("Too many active timers (limit " + MAX_ACTIVE_TIMERS + ").");
     }
     const rawMs = VmNumber(ms);
     const clampedMs = vmNumberIsFinite(rawMs) && rawMs > 0 ? vmMathMin(2147483647, vmMathFloor(rawMs)) : 0;
@@ -817,14 +1124,14 @@ const bootstrapScript = new vm.Script(
     }
   };
 
-  const fireTimer = (id) => {
+  const fireTimer = (id, ownerEvalId) => {
     const entry = vmReflectApply(vmMapGet, vmTimers, [id]);
     if (!entry) return;
     vmReflectApply(vmMapDelete, vmTimers, [id]);
     try {
       vmReflectApply(entry.fn, undefined, entry.args);
     } catch (err) {
-      _h.reportBackgroundError("uncaughtException", safeFormatError(err));
+      _h.reportBackgroundError("uncaughtException", safeFormatError(err), ownerEvalId);
     }
   };
 
@@ -1046,9 +1353,9 @@ const bootstrapScript = new vm.Script(
 
   const callAction = async (method, opts) => {
     const norm = normalizeWindowArg(opts);
-    let shouldEmit = true;
+    let shouldEmit = false;
     if (norm && typeof norm === "object" && !vmArrayIsArray(norm)) {
-      shouldEmit = norm.emit !== false;
+      shouldEmit = norm.emit === true;
       delete norm.emit;
     }
     const res = await callHost(method, norm);
@@ -1069,9 +1376,9 @@ const bootstrapScript = new vm.Script(
 
       async get_window_state(opts) {
         const norm = normalizeWindowArg(opts);
-        let shouldEmit = true;
+        let shouldEmit = false;
         if (norm && typeof norm === "object" && !vmArrayIsArray(norm)) {
-          shouldEmit = norm.emit !== false;
+          shouldEmit = norm.emit === true;
           delete norm.emit;
         }
         const res = await callHost("get_window_state", norm);
@@ -1083,9 +1390,9 @@ const bootstrapScript = new vm.Script(
 
       async inspect_region(opts) {
         const norm = normalizeWindowArg(opts);
-        let shouldEmit = true;
+        let shouldEmit = false;
         if (norm && typeof norm === "object" && !vmArrayIsArray(norm)) {
-          shouldEmit = norm.emit !== false;
+          shouldEmit = norm.emit === true;
           delete norm.emit;
         }
         const res = await callHost("inspect_region", norm);
@@ -1121,7 +1428,7 @@ const bootstrapScript = new vm.Script(
       async screenshot(opts) {
         const safeOpts = opts && typeof opts === "object" && !vmArrayIsArray(opts) ? opts : vmObjectCreate(null);
         const clean = vmObjectAssign(vmObjectCreate(null), safeOpts);
-        const shouldEmit = clean.emit !== false;
+        const shouldEmit = clean.emit === true;
         delete clean.emit;
         const res = await callHost("screenshot", clean);
         const shot = res && (res.screenshot || res.Screenshot);
@@ -1184,6 +1491,8 @@ const bootstrapScript = new vm.Script(
     ]);
   };
 
+  const createImportDisabledError = () => new VmTypeError("Dynamic import() is disabled in computer_js.");
+
   return vmObjectFreeze(
     vmObjectAssign(vmObjectCreate(null), {
       runCell,
@@ -1191,21 +1500,38 @@ const bootstrapScript = new vm.Script(
       deliverRpc,
       deliverFetch,
       formatError: safeFormatError,
+      createImportDisabledError,
     })
   );
 })();
 `,
-  { filename: "computer_js_bootstrap.mjs" }
+  {
+    filename: "computer_js_bootstrap.mjs",
+    importModuleDynamically() {
+      throw new TypeError("Dynamic import() is disabled in computer_js.");
+    },
+  }
 );
 
 vmBridge = bootstrapScript.runInContext(vmContext);
 
 function handleEval(id, code) {
   activeEvalId = id;
+  evalWriteBytes = 0;
+  evalWriteLimitWarned = false;
   try {
-    const wrapped = `'use strict';\n(async () => {\n${code}\n})`;
-    const script = new vm.Script(wrapped, { filename: `computer_js_cell_${id}.mjs` });
+    const lbl = "__cell_lbl_" + crypto.randomBytes(16).toString("hex");
+    const wrapped = `'use strict';\n(async function () {\n${lbl}: {\n${code}\n;break ${lbl};\n}\n})`;
+    const script = new vm.Script(wrapped, {
+      filename: `computer_js_cell_${id}.mjs`,
+      importModuleDynamically() {
+        throw vmBridge.createImportDisabledError();
+      },
+    });
     const cellFn = script.runInContext(vmContext);
+    if (typeof cellFn !== "function") {
+      throw new Error("Cell compilation did not produce a function.");
+    }
     vmBridge.runCell(id, cellFn);
   } catch (err) {
     reportEvalResult(id, false, true, "", safeHostErrorString(err));
@@ -1242,13 +1568,19 @@ rl.on("line", (line) => {
   if (!msg || typeof msg !== "object") return;
 
   if (msg.type === "rpc_result") {
+    const reqId = Number(msg.reqId);
+    const ownerEvalId = hostRpcOwners.get(reqId);
+    hostRpcOwners.delete(reqId);
+    if (ownerEvalId !== undefined && (abortedEvalIds.has(ownerEvalId) || ownerEvalId !== activeEvalId)) {
+      return;
+    }
     const payload = msg.ok
       ? (msg.result === undefined ? "null" : hostJsonStringify(msg.result))
       : String(msg.error || "RPC call failed");
     try {
-      vmBridge.deliverRpc(Number(msg.reqId), Boolean(msg.ok), payload);
+      vmBridge.deliverRpc(reqId, Boolean(msg.ok), payload);
     } catch (err) {
-      reportBackgroundError("uncaughtException", safeHostErrorString(err));
+      reportBackgroundError("uncaughtException", safeHostErrorString(err), ownerEvalId);
     }
   } else if (msg.type === "eval") {
     handleEval(msg.id, typeof msg.code === "string" ? msg.code : "");

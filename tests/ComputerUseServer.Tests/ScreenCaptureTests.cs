@@ -438,6 +438,19 @@ public class ScreenCaptureTests
     }
 
     [Fact]
+    public void NormalizeImageFormatDefaultsToJpegAndSupportsPng()
+    {
+        Assert.Equal("jpeg", ScreenCapture.NormalizeImageFormat(null));
+        Assert.Equal("jpeg", ScreenCapture.NormalizeImageFormat(""));
+        Assert.Equal("jpeg", ScreenCapture.NormalizeImageFormat("   "));
+        Assert.Equal("jpeg", ScreenCapture.NormalizeImageFormat("jpg"));
+        Assert.Equal("jpeg", ScreenCapture.NormalizeImageFormat("JPEG"));
+        Assert.Equal("png", ScreenCapture.NormalizeImageFormat("png"));
+        Assert.Equal("png", ScreenCapture.NormalizeImageFormat("PNG"));
+        Assert.Throws<ArgumentException>(() => ScreenCapture.NormalizeImageFormat("webp"));
+    }
+
+    [Fact]
     public void EncodeBitmapSupportsPngAndJpeg()
     {
         using var bmp = new Bitmap(256, 256, PixelFormat.Format32bppArgb);
@@ -560,5 +573,40 @@ public class ScreenCaptureTests
         // 7. Desktop screenshot (WindowId == 0) skips window staleness check
         var desktopShot = new CachedScreenshot { Id = "ss_desk", WindowId = 0, OriginX = 0, OriginY = 0, WindowWidth = 1920, WindowHeight = 1080 };
         ComputerUseService.ValidateScreenshotBoundsNotStale(desktopShot, movedWin);
+    }
+
+    [Fact]
+    public void ValidateAndResolveOutputPathRejectsDanglingSymlinkAncestorIfSymlinkCreationAllowed()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"agy_dangling_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        string missingTarget = Path.Combine(tempRoot, "does_not_exist_target");
+        string danglingLink = Path.Combine(tempRoot, "dangling_dir");
+        try
+        {
+            try
+            {
+                Directory.CreateSymbolicLink(danglingLink, missingTarget);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // Developer Mode / SeCreateSymbolicLinkPrivilege not enabled; verify helper still returns false on normal dir.
+                Assert.False(ScreenCapture.IsForbiddenReparsePoint(tempRoot));
+                return;
+            }
+            catch (IOException)
+            {
+                Assert.False(ScreenCapture.IsForbiddenReparsePoint(tempRoot));
+                return;
+            }
+
+            Assert.True(ScreenCapture.IsForbiddenReparsePoint(danglingLink));
+            string targetFile = Path.Combine(danglingLink, "shot.png");
+            Assert.Throws<ArgumentException>(() => ScreenCapture.ValidateAndResolveOutputPath(targetFile, "png", out _));
+        }
+        finally
+        {
+            try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
     }
 }

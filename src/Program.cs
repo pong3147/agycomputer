@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Encodings.Web;
@@ -88,13 +89,14 @@ internal static class Program
                     includeText: !opts.ContainsKey("no-text"),
                     includeOcr: opts.ContainsKey("ocr"),
                     annotate: opts.ContainsKey("annotate"),
-                    maxElements: GetIntOpt(opts, "max-elements", 300),
-                    maxWidth: GetIntOpt(opts, "max-width", 1440),
+                    maxElements: GetIntOpt(opts, "max-elements", UiaEngine.DefaultMaxElements),
+                    maxWidth: GetIntOpt(opts, "max-width", ScreenCapture.DefaultWindowMaxWidth),
                     includePopups: !opts.ContainsKey("no-popups"),
                     preferWgc: !opts.ContainsKey("no-wgc"),
                     format: GetOpt(opts, "format"),
                     quality: GetIntOpt(opts, "quality", 85),
-                    ocrLanguage: GetOpt(opts, "ocr-lang")).ConfigureAwait(false),
+                    ocrLanguage: GetOpt(opts, "ocr-lang"),
+                    includeBounds: opts.ContainsKey("bounds")).ConfigureAwait(false),
                 "inspect-region" => await svc.InspectRegionAsync(
                     windowId: GetNullableLongOpt(opts, "window-id"),
                     region: GetOpt(opts, "region"),
@@ -116,7 +118,7 @@ internal static class Program
                         GetNullableIntOpt(opts, "monitor"),
                         opts.ContainsKey("grid"),
                         !opts.ContainsKey("no-cursor"),
-                        GetIntOpt(opts, "max-width", 1600),
+                        GetIntOpt(opts, "max-width", ScreenCapture.DefaultDesktopMaxWidth),
                         GetOpt(opts, "out"),
                         GetOpt(opts, "format"),
                         GetIntOpt(opts, "quality", 85)),
@@ -225,9 +227,10 @@ internal static class Program
     {
         try
         {
+            string nodePath = JsReplHost.ResolveNodeExecutablePath();
             var psi = new ProcessStartInfo
             {
-                FileName = "node",
+                FileName = nodePath,
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
@@ -239,7 +242,7 @@ internal static class Program
 
             using var proc = Process.Start(psi);
             if (proc == null)
-                return (null, null, "Failed to start 'node -v'.");
+                return (null, null, $"Failed to start '{nodePath} -v'.");
 
             using var cts = new CancellationTokenSource(5000);
             var outTask = proc.StandardOutput.ReadToEndAsync(cts.Token);
@@ -388,15 +391,34 @@ internal static class Program
         return new { status = "ok", count = wins.Count, windows = wins, screenCurtain = svc.Windows.DetectScreenCurtain() };
     }
 
-    private static Dictionary<string, string?> ParseArgs(string[] raw)
+    private static readonly HashSet<string> ValueOptions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "text", "title", "query", "value", "key", "keys", "url", "output", "out", "output-path",
+        "code", "region", "format", "action", "refresh", "method", "arguments", "args",
+        "ocr-lang", "screenshot-id", "button", "app", "id", "window-id", "pid", "ms", "timeout-ms",
+        "x", "y", "from-x", "from-y", "to-x", "to-y", "dx", "dy", "scroll-x", "scroll-y",
+        "max-width", "max-elements", "quality", "zoom", "repeat", "hold-ms", "duration-ms",
+        "settle-ms", "steps", "clicks", "click-count", "element-index", "monitor", "monitor-index",
+        "modifiers", "wait-for-window-title", "wait-ms"
+    };
+
+    internal static Dictionary<string, string?> ParseArgs(string[] raw)
     {
         var map = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < raw.Length; i++)
         {
-            if (raw[i].StartsWith("--"))
+            if (raw[i].StartsWith("--", StringComparison.Ordinal))
             {
-                string key = raw[i][2..];
-                if (i + 1 < raw.Length && !raw[i + 1].StartsWith("--"))
+                string body = raw[i][2..];
+                int eq = body.IndexOf('=');
+                if (eq > 0)
+                {
+                    map[body[..eq]] = body[(eq + 1)..];
+                    continue;
+                }
+
+                string key = body;
+                if (i + 1 < raw.Length && (ValueOptions.Contains(key) || !raw[i + 1].StartsWith("--", StringComparison.Ordinal)))
                     map[key] = raw[++i];
                 else
                     map[key] = "true";
@@ -424,13 +446,13 @@ internal static class Program
     private static long? GetNullableLongOpt(Dictionary<string, string?> opts, string key) =>
         opts.TryGetValue(key, out var v) && long.TryParse(v, out long n) ? n : null;
 
-    private static double? GetNullableDoubleOpt(Dictionary<string, string?> opts, string key) =>
-        opts.TryGetValue(key, out var v) && double.TryParse(v, out double n) ? n : null;
+    internal static double? GetNullableDoubleOpt(Dictionary<string, string?> opts, string key) =>
+        opts.TryGetValue(key, out var v) && double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out double n) ? n : null;
 
-    private static double GetDoubleOpt(Dictionary<string, string?> opts, string primary, string alias)
+    internal static double GetDoubleOpt(Dictionary<string, string?> opts, string primary, string alias)
     {
-        if (opts.TryGetValue(primary, out var v1) && double.TryParse(v1, out double n1)) return n1;
-        if (opts.TryGetValue(alias, out var v2) && double.TryParse(v2, out double n2)) return n2;
+        if (opts.TryGetValue(primary, out var v1) && double.TryParse(v1, NumberStyles.Float, CultureInfo.InvariantCulture, out double n1)) return n1;
+        if (opts.TryGetValue(alias, out var v2) && double.TryParse(v2, NumberStyles.Float, CultureInfo.InvariantCulture, out double n2)) return n2;
         throw new ArgumentException($"Missing required option --{primary}");
     }
 

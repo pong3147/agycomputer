@@ -177,6 +177,31 @@ public class UiaAndSecurityTests
     }
 
     [Fact]
+    public void FormatElementLineOmitsBoundsByDefaultAndIncludesWhenRequested()
+    {
+        var btn = new CachedElement
+        {
+            Index = 5,
+            ControlTypeId = 50000,
+            ControlType = "Button",
+            Name = "Save",
+            IsEnabled = true,
+            RelX = 50,
+            RelY = 120,
+            RelWidth = 220,
+            RelHeight = 30,
+            Actions = new List<string> { "Invoke" }
+        };
+
+        string compactLine = UiaEngine.FormatElementLine(btn, "", isSelected: false, toggleState: -1, expandState: -1);
+        Assert.DoesNotContain("(50,120,220x30)", compactLine);
+        Assert.Contains("[5] Button \"Save\"", compactLine);
+
+        string withBoundsLine = UiaEngine.FormatElementLine(btn, "", isSelected: false, toggleState: -1, expandState: -1, includeBounds: true);
+        Assert.Contains("(50,120,220x30)", withBoundsLine);
+    }
+
+    [Fact]
     public void UiaEngineValidatesStaleTtlNullElementAndEditableControlRules()
     {
         using var uia = new UiaEngine();
@@ -217,5 +242,78 @@ public class UiaAndSecurityTests
         Assert.False(UiaEngine.RuntimeIdsEqual(new[] { 42, 1001, 3 }, new[] { 42, 1001, 4 }));
         Assert.False(UiaEngine.RuntimeIdsEqual(new[] { 42, 1001 }, new[] { 42, 1001, 3 }));
         Assert.False(UiaEngine.RuntimeIdsEqual(null, new[] { 1 }));
+    }
+
+    [Theory]
+    [InlineData("python.exe", true)]
+    [InlineData("pythonw.exe", true)]
+    [InlineData("py.exe", true)]
+    [InlineData("node.exe", true)]
+    [InlineData("dotnet.exe", true)]
+    [InlineData("wt.exe", true)]
+    [InlineData("explorer.exe", true)]
+    [InlineData("ssh.exe", true)]
+    [InlineData("curl.exe", true)]
+    [InlineData("git.exe", true)]
+    [InlineData("winget.exe", true)]
+    [InlineData("taskkill.exe", true)]
+    [InlineData("calc.exe", false)]
+    public void ExpandedBlockedInterpreterExesRejectsLolbinsAndTerminals(string exe, bool expectedBlocked)
+    {
+        Assert.Equal(expectedBlocked, WindowManager.IsBlockedInterpreterExe(exe));
+    }
+
+    [Theory]
+    [InlineData("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App", "Windows Terminal", true)]
+    [InlineData(@"C:\Program Files\Git\git-bash.exe", "Git Bash", true)]
+    [InlineData("CanonicalGroupLimited.Ubuntu_79rhkp1fndgsc!ubuntu", "Ubuntu", true)]
+    [InlineData("PythonSoftwareFoundation.Python.3.12_qbz5n2kfra8p0!Python", "Python 3.12", true)]
+    [InlineData("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", "Calculator", false)]
+    public void IsBlockedAppsFolderEntryBlocksTerminalsAndInterpreters(string appId, string displayName, bool expectedBlocked)
+    {
+        Assert.Equal(expectedBlocked, WindowManager.IsBlockedAppsFolderEntry(appId, displayName));
+    }
+
+    [Fact]
+    public async Task LaunchAppRejectsUnregisteredFakeUwpAumid()
+    {
+        var wm = new WindowManager();
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            wm.LaunchAppAsync("FakeUnregisteredPkg_1234567890abc!App", waitMs: 200));
+        Assert.Contains("not registered", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void ParseArgumentsIntoListFollowsMsvcrtBackslashQuoteRules()
+    {
+        var args1 = new Collection<string>();
+        WindowManager.ParseArgumentsIntoList("--dir \"C:\\My Docs\\\\\" --flag", args1);
+        Assert.Equal(new[] { "--dir", @"C:\My Docs\", "--flag" }, args1);
+
+        var args2 = new Collection<string>();
+        WindowManager.ParseArgumentsIntoList("a\\\"b c\\\\\\\"d", args2);
+        Assert.Equal(new[] { "a\"b", "c\\\"d" }, args2);
+    }
+
+    [Fact]
+    public void TryReadNvdaIniSharedReadsWhileOpenedForWrite()
+    {
+        string tmpIni = Path.Combine(Path.GetTempPath(), $"agy_nvda_shared_{Guid.NewGuid():N}.ini");
+        try
+        {
+            using (var writer = new FileStream(tmpIni, FileMode.Create, FileAccess.Write, FileShare.ReadWrite))
+            {
+                byte[] bytes = System.Text.Encoding.UTF8.GetBytes("[vision]\n[[screenCurtain]]\nenabled = True\n");
+                writer.Write(bytes, 0, bytes.Length);
+                writer.Flush();
+
+                Assert.True(WindowManager.TryReadNvdaIniShared(tmpIni, out string content));
+                Assert.True(WindowManager.ParseNvdaScreenCurtainEnabled(content));
+            }
+        }
+        finally
+        {
+            try { if (File.Exists(tmpIni)) File.Delete(tmpIni); } catch { }
+        }
     }
 }

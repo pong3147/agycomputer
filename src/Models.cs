@@ -186,4 +186,5 @@ public sealed class WindowObservation
     public Dictionary<int, CachedElement> Elements { get; set; } = new();
     public List<string> ScreenshotIds { get; set; } = new();
     public DateTime CapturedAtUtc { get; set; } = DateTime.UtcNow;
+    public DateTime? ElementsCapturedAtUtc { get; set; }
 }

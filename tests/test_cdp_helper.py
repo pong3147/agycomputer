@@ -604,6 +604,131 @@ class ServerShimTests(unittest.TestCase):
                     parent.kill()
                     parent.wait(timeout=5)
 
+    def test_validate_launch_url_and_screenshot_out_path(self):
+        self.assertEqual(cdp_helper.validate_launch_url("https://example.com/login"), "https://example.com/login")
+        self.assertEqual(cdp_helper.validate_launch_url("about:blank"), "about:blank")
+        for bad_url in (
+            "file:///C:/Windows/win.ini",
+            "--load-extension=C:\\evil",
+            "javascript:alert(1)",
+            "https://example.com\n--evil",
+        ):
+            with self.assertRaises(ValueError):
+                cdp_helper.validate_launch_url(bad_url)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ok_png = os.path.join(tmp, "shot.png")
+            self.assertEqual(cdp_helper.validate_screenshot_out_path(ok_png), os.path.abspath(ok_png))
+            for bad_out in (
+                r"\\server\share\shot.png",
+                "//server/share/shot.png",
+                os.path.join(tmp, "evil.exe"),
+                tmp,
+            ):
+                with self.assertRaises(ValueError):
+                    cdp_helper.validate_screenshot_out_path(bad_out)
+
+    def test_snapshot_js_redacts_webkit_text_security_and_contenteditable_pin(self):
+        node_exe = shutil.which("node")
+        if not node_exe:
+            self.skipTest("Node.js not available")
+
+        harness = r"""
+const snapFn = %SNAP_JS%;
+const cssPw = {
+    tagName: 'INPUT',
+    id: 'pw_css',
+    type: 'text',
+    placeholder: '',
+    title: '',
+    innerText: '',
+    textContent: '',
+    disabled: false,
+    labels: [],
+    _style: { display: 'block', visibility: 'visible', webkitTextSecurity: 'disc', getPropertyValue: (k) => k === '-webkit-text-security' ? 'disc' : '' },
+    getAttribute(n) { return n === 'type' ? 'text' : null; },
+    getBoundingClientRect() { return { width: 100, height: 30 }; },
+    closest() { return null; },
+};
+Object.defineProperty(cssPw, 'value', { get() { throw new Error('LEAKED_CSS_PW'); } });
+
+const cePin = {
+    tagName: 'DIV',
+    id: 'pin_box',
+    type: '',
+    placeholder: '',
+    title: 'PIN 입력',
+    innerText: '987654',
+    textContent: '987654',
+    disabled: false,
+    isContentEditable: true,
+    labels: [],
+    _style: { display: 'block', visibility: 'visible', webkitTextSecurity: 'none', getPropertyValue: () => '' },
+    getAttribute(n) { return ({ contenteditable: 'true', role: 'textbox', 'aria-label': '비밀번호' })[n] || null; },
+    getBoundingClientRect() { return { width: 100, height: 30 }; },
+    closest() { return null; },
+};
+
+globalThis.window = { getComputedStyle: (el) => el._style };
+globalThis.location = { href: 'https://bank.example.kr/pin' };
+globalThis.document = {
+    title: 'PIN',
+    body: { innerText: 'PIN' },
+    getElementById() { return null; },
+    querySelectorAll(sel) { return sel === 'label[for]' ? [] : [cssPw, cePin]; }
+};
+console.log(JSON.stringify(snapFn()));
+""".replace("%SNAP_JS%", cdp_helper.SNAPSHOT_FRAME_JS)
+
+        proc = subprocess.run([node_exe, "-e", harness], capture_output=True, text=True, encoding="utf-8", check=True)
+        data = json.loads(proc.stdout)
+        by_id = {e["id"]: e for e in data["interactive"]}
+        self.assertTrue(by_id["pw_css"]["isPassword"])
+        self.assertEqual(by_id["pw_css"]["value"], "[REDACTED]")
+        self.assertTrue(by_id["pin_box"]["isPassword"])
+        self.assertEqual(by_id["pin_box"]["value"], "[REDACTED]")
+        self.assertNotIn("987654", by_id["pin_box"]["label"])
+
+    def test_fetch_cdp_json_uses_no_proxy_opener_and_blocks_redirects(self):
+        from unittest.mock import patch, MagicMock
+        import urllib.error
+
+        fake_resp = MagicMock()
+        fake_resp.read.return_value = b'[{"type":"page","url":"https://a.test"}]'
+        fake_resp.__enter__.return_value = fake_resp
+        fake_resp.__exit__.return_value = False
+
+        with patch.object(cdp_helper._NO_PROXY_OPENER, "open", return_value=fake_resp) as mock_open:
+            res = cdp_helper.fetch_cdp_json("http://127.0.0.1:9222/json/list", timeout_s=2.0)
+            self.assertEqual(len(res), 1)
+            mock_open.assert_called_once_with("http://127.0.0.1:9222/json/list", timeout=2.0)
+
+        handler = cdp_helper._NoRedirectHandler()
+        req = urllib.request.Request("http://127.0.0.1:9222/json/list")
+        with self.assertRaises(urllib.error.HTTPError):
+            handler.redirect_request(req, None, 302, "Found", {}, "http://evil.example/")
+
+    def test_inspect_frame_matches_treats_is_enabled_exception_as_false(self):
+        class ThrowingEnabledLocator:
+            def is_visible(self, timeout=500):
+                return True
+            def is_enabled(self, timeout=500):
+                raise RuntimeError("detached")
+
+        class FakeLocGroup:
+            def count(self):
+                return 1
+            def nth(self, idx):
+                return ThrowingEnabledLocator()
+
+        class FakeFrameObj:
+            def locator(self, sel):
+                return FakeLocGroup()
+
+        vis_en, vis_any = cdp_helper._inspect_frame_matches(FakeFrameObj(), "button")
+        self.assertEqual(len(vis_any), 1)
+        self.assertEqual(len(vis_en), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

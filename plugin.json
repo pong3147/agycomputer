@@ -2,7 +2,7 @@
   "name": "computer-use",
   "displayName": "Computer Use v3 (Window2 + WGC + Game Assist + JS REPL)",
   "version": "3.0.0",
-  "description": "Native Windows GUI, visual assistance, and game automation plugin for Antigravity with Windows.Graphics.Capture (WGC), UI Automation v3, zoomed region OCR, game scan-code/hold/3D-look inputs, persistent Node.js JS REPL (computer_js), and ego lite / Playwright CDP web routing.",
+  "description": "Native Windows GUI, visual assistance, and game automation plugin for Antigravity with token-efficient WGC/JPEG capture, UI Automation v3, zoomed region OCR, game scan-code/hold/3D-look inputs, hardened persistent Node.js JS REPL (computer_js), and a separate cdp-browser skill for certificate/security-module Chrome/Edge sites.",
   "author": {
     "name": "pong3147",
     "url": "https://github.com/pong3147"

@@ -15,6 +15,9 @@ public sealed class JsEvalResult
     public string? Value { get; set; }
     public string? Error { get; set; }
     public List<string> ImagePaths { get; set; } = new();
+    public bool OutputTruncated { get; set; }
+    public bool ValueTruncated { get; set; }
+    public List<string> Warnings { get; set; } = new();
 }
 
 /// <summary>
@@ -26,6 +29,9 @@ public sealed class JsReplHost : IDisposable
 {
     internal const int MaxEmittedImagesPerEval = 6;
     internal const long MaxEmitImageBytes = 10L * 1024 * 1024;
+    internal const int MaxOutputCharsPerEval = 16_000;
+    internal const int MaxReturnValueCharsPerEval = 12_000;
+    private const int MaxBufferedOutputChars = 256_000;
     private const int MaxStderrTailLines = 100;
     private const int MaxStderrLineChars = 2048;
     private const int MaxKnownScreenshotPaths = SessionState.MaxCachedScreenshots * 2;
@@ -33,6 +39,8 @@ public sealed class JsReplHost : IDisposable
     private readonly ComputerUseService _svc;
     private readonly string _workerPath;
     private readonly SemaphoreSlim _evalLock = new(1, 1);
+    private readonly SemaphoreSlim _stdinLock = new(1, 1);
+    private readonly SemaphoreSlim _rpcDispatchLock = new(1, 1);
     private readonly object _stderrLock = new();
     private readonly Queue<string> _stderrTail = new();
     private readonly object _knownPathsLock = new();
@@ -44,6 +52,7 @@ public sealed class JsReplHost : IDisposable
     private StreamWriter? _stdin;
     private StreamReader? _stdout;
     private int _evalSeq;
+    private int _disposed;
 
     private static readonly SemaphoreSlim NodeProbeLock = new(1, 1);
     private static volatile NodePermissionConfig? _cachedNodeConfig;
@@ -56,6 +65,7 @@ public sealed class JsReplHost : IDisposable
     };
 
     private sealed record NodePermissionConfig(
+        string NodePath,
         string VersionString,
         int Major,
         int Minor,
@@ -187,13 +197,83 @@ public sealed class JsReplHost : IDisposable
         return int.TryParse(parts[0], out major) && int.TryParse(parts[1], out minor);
     }
 
+    internal static string ResolveNodeExecutablePath(
+        string? envOverride = null,
+        string? pathEnv = null,
+        bool allowWellKnownFallback = true)
+    {
+        string? explicitPath = envOverride ?? Environment.GetEnvironmentVariable("COMPUTER_JS_NODE");
+        if (!string.IsNullOrWhiteSpace(explicitPath))
+        {
+            string trimmed = explicitPath.Trim().Trim('"');
+            if (trimmed.Contains('\0'))
+                throw new InvalidOperationException("COMPUTER_JS_NODE contains a NUL character.");
+            if (IsUncOrDevicePath(trimmed))
+                throw new InvalidOperationException("COMPUTER_JS_NODE must be a local drive path, not a UNC or device path.");
+            if (!IsDriveRootedLocalPath(trimmed))
+                throw new InvalidOperationException("COMPUTER_JS_NODE must be an absolute local path to node.exe.");
+            if (!trimmed.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("COMPUTER_JS_NODE must point to a .exe executable.");
+
+            string fullExplicit = Path.GetFullPath(trimmed);
+            if (!File.Exists(fullExplicit))
+                throw new FileNotFoundException($"COMPUTER_JS_NODE executable not found at '{fullExplicit}'.", fullExplicit);
+            return fullExplicit;
+        }
+
+        string? rawPath = pathEnv ?? Environment.GetEnvironmentVariable("PATH");
+        if (!string.IsNullOrWhiteSpace(rawPath))
+        {
+            foreach (string rawEntry in rawPath.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string dir = rawEntry.Trim().Trim('"');
+                if (string.IsNullOrWhiteSpace(dir)) continue;
+                if (dir.Contains('\0')) continue;
+                // Strictly skip relative PATH entries ('.', '.\', etc.) and UNC/device paths to prevent CWD hijacking.
+                if (IsUncOrDevicePath(dir) || !IsDriveRootedLocalPath(dir)) continue;
+
+                try
+                {
+                    string candidate = Path.GetFullPath(Path.Combine(dir, "node.exe"));
+                    if (File.Exists(candidate))
+                        return candidate;
+                }
+                catch { }
+            }
+        }
+
+        if (allowWellKnownFallback)
+        {
+            string?[] wellKnownRoots =
+            {
+                Environment.GetEnvironmentVariable("ProgramFiles"),
+                Environment.GetEnvironmentVariable("ProgramFiles(x86)")
+            };
+            foreach (string? root in wellKnownRoots)
+            {
+                if (string.IsNullOrWhiteSpace(root)) continue;
+                try
+                {
+                    string candidate = Path.GetFullPath(Path.Combine(root, "nodejs", "node.exe"));
+                    if (File.Exists(candidate))
+                        return candidate;
+                }
+                catch { }
+            }
+        }
+
+        throw new InvalidOperationException(
+            "Node.js executable ('node.exe') was not found on PATH. Install Node.js 20+ or set COMPUTER_JS_NODE to the full path of node.exe.");
+    }
+
     private static async Task<(int ExitCode, string Stdout, string Stderr)> RunNodeProbeAsync(
+        string nodePath,
         string argument,
         CancellationToken ct)
     {
         var psi = new ProcessStartInfo
         {
-            FileName = "node",
+            FileName = nodePath,
             UseShellExecute = false,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
@@ -204,7 +284,7 @@ public sealed class JsReplHost : IDisposable
         psi.ArgumentList.Add(argument);
 
         using var proc = Process.Start(psi)
-            ?? throw new InvalidOperationException("Failed to start Node.js executable ('node') while probing permissions.");
+            ?? throw new InvalidOperationException($"Failed to start Node.js executable ('{nodePath}') while probing permissions.");
 
         using var timeoutCts = new CancellationTokenSource(5000);
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token, ct);
@@ -234,16 +314,19 @@ public sealed class JsReplHost : IDisposable
 
     private static async Task<NodePermissionConfig> GetNodePermissionConfigAsync(CancellationToken ct)
     {
+        string nodePath = ResolveNodeExecutablePath();
         var cached = _cachedNodeConfig;
-        if (cached != null) return cached;
+        if (cached != null && string.Equals(cached.NodePath, nodePath, StringComparison.OrdinalIgnoreCase))
+            return cached;
 
         await NodeProbeLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             cached = _cachedNodeConfig;
-            if (cached != null) return cached;
+            if (cached != null && string.Equals(cached.NodePath, nodePath, StringComparison.OrdinalIgnoreCase))
+                return cached;
 
-            var (verExit, verOut, verErr) = await RunNodeProbeAsync("-v", ct).ConfigureAwait(false);
+            var (verExit, verOut, verErr) = await RunNodeProbeAsync(nodePath, "-v", ct).ConfigureAwait(false);
             if (verExit != 0 || !TryParseNodeVersion(verOut, out int major, out int minor))
             {
                 throw new InvalidOperationException(
@@ -254,7 +337,7 @@ public sealed class JsReplHost : IDisposable
             bool supportsAllowNet = false;
             try
             {
-                var (helpExit, helpOut, _) = await RunNodeProbeAsync("--help", ct).ConfigureAwait(false);
+                var (helpExit, helpOut, _) = await RunNodeProbeAsync(nodePath, "--help", ct).ConfigureAwait(false);
                 if (helpExit == 0 && helpOut.Contains("--allow-net", StringComparison.Ordinal))
                     supportsAllowNet = true;
             }
@@ -267,7 +350,7 @@ public sealed class JsReplHost : IDisposable
                 supportsAllowNet = false;
             }
 
-            var config = new NodePermissionConfig(verOut.Trim(), major, minor, permissionFlag, supportsAllowNet);
+            var config = new NodePermissionConfig(nodePath, verOut.Trim(), major, minor, permissionFlag, supportsAllowNet);
             _cachedNodeConfig = config;
             return config;
         }
@@ -412,7 +495,7 @@ public sealed class JsReplHost : IDisposable
 
         var psi = new ProcessStartInfo
         {
-            FileName = "node",
+            FileName = nodeConfig.NodePath,
             UseShellExecute = false,
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
@@ -423,12 +506,17 @@ public sealed class JsReplHost : IDisposable
             CreateNoWindow = true
         };
 
-        // Layer 1 defense-in-depth: Node OS/runtime permission model + V8 codegen lock.
+        // Layer 1 defense-in-depth: Node OS/runtime permission model + V8 codegen lock + VM module callback.
         // Grant ONLY read access to the exact worker directory; deny fs-write, child-process,
-        // worker-threads, FFI, addons, WASI, inspector, and (by default) network.
+        // worker-threads, FFI, addons, WASI, and inspector.
+        // --experimental-vm-modules is required so vm.Script's importModuleDynamically callback
+        // intercepts dynamic import() with a VM-realm TypeError instead of leaking a host-realm error.
+        // Note: runtime-level network blocking (--allow-net) requires Node 25+; on Node 20-24,
+        // fetch is omitted at the VM context guardrail layer unless COMPUTER_JS_ALLOW_FETCH=1.
         psi.ArgumentList.Add(nodeConfig.PermissionFlag);
         psi.ArgumentList.Add($"--allow-fs-read={replDir}");
         psi.ArgumentList.Add("--disallow-code-generation-from-strings");
+        psi.ArgumentList.Add("--experimental-vm-modules");
         if (nodeConfig.SupportsAllowNet &&
             string.Equals(Environment.GetEnvironmentVariable("COMPUTER_JS_ALLOW_FETCH"), "1", StringComparison.Ordinal))
         {
@@ -525,16 +613,70 @@ public sealed class JsReplHost : IDisposable
 
     public async Task<JsEvalResult> EvalAsync(string code, int timeoutMs = 30000, CancellationToken ct = default)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        bool lockAcquired = false;
         await _evalLock.WaitAsync(ct).ConfigureAwait(false);
+        lockAcquired = true;
         try
         {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             await EnsureStartedAsync(ct).ConfigureAwait(false);
             int evalId = Interlocked.Increment(ref _evalSeq);
             var outputs = new List<string>();
             var imagePaths = new List<string>();
+            int bufferedWriteChars = 0;
+            int droppedWriteChars = 0;
+
+            JsEvalResult BuildEvalResult(bool ok, string? rawValue, string? error)
+            {
+                string joined = string.Join("\n", outputs);
+                string cappedOutput = CapTextWithHeadTail(
+                    joined,
+                    MaxOutputCharsPerEval,
+                    out bool outTrunc,
+                    out int outOmitted,
+                    droppedWriteChars);
+
+                string? cappedValue = rawValue;
+                bool valTrunc = false;
+                int valOmitted = 0;
+                if (rawValue != null)
+                {
+                    cappedValue = CapTextWithHeadTail(
+                        rawValue,
+                        MaxReturnValueCharsPerEval,
+                        out valTrunc,
+                        out valOmitted);
+                }
+
+                var warnings = new List<string>();
+                if (outTrunc)
+                {
+                    warnings.Add(
+                        $"JS output was truncated to {MaxOutputCharsPerEval} chars ({outOmitted} chars omitted). Print only essential fields.");
+                }
+                if (valTrunc)
+                {
+                    warnings.Add(
+                        $"JS return value was truncated to {MaxReturnValueCharsPerEval} chars ({valOmitted} chars omitted).");
+                }
+
+                return new JsEvalResult
+                {
+                    Ok = ok,
+                    Output = cappedOutput,
+                    Value = cappedValue,
+                    Error = error,
+                    ImagePaths = imagePaths,
+                    OutputTruncated = outTrunc,
+                    ValueTruncated = valTrunc,
+                    Warnings = warnings
+                };
+            }
 
             using var timeoutCts = new CancellationTokenSource(Math.Clamp(timeoutMs, 1000, 120000));
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token, ct);
+            using var rpcCts = CancellationTokenSource.CreateLinkedTokenSource(linkedCts.Token);
 
             var evalPayload = new JsonObject
             {
@@ -545,185 +687,221 @@ public sealed class JsReplHost : IDisposable
 
             try
             {
-                await _stdin!.WriteLineAsync(evalPayload.ToJsonString(JsonOpts)).ConfigureAwait(false);
-                await _stdin.FlushAsync(linkedCts.Token).ConfigureAwait(false);
+                await WriteStdinLineAsync(evalPayload.ToJsonString(JsonOpts), linkedCts.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
                 Reset();
-                return new JsEvalResult
-                {
-                    Ok = false,
-                    Output = string.Join("\n", outputs),
-                    ImagePaths = imagePaths,
-                    Error = ct.IsCancellationRequested
+                return BuildEvalResult(
+                    ok: false,
+                    rawValue: null,
+                    error: ct.IsCancellationRequested
                         ? "JS cell cancelled while sending eval request. Worker was reset cleanly."
-                        : $"JS cell timed out after {timeoutMs}ms while sending eval request. Worker was reset cleanly."
-                };
+                        : $"JS cell timed out after {timeoutMs}ms while sending eval request. Worker was reset cleanly.");
             }
             catch (Exception ex) when (ex is IOException or ObjectDisposedException)
             {
                 string stderr = GetStderrTail();
                 Reset();
-                return new JsEvalResult
-                {
-                    Ok = false,
-                    Output = string.Join("\n", outputs),
-                    ImagePaths = imagePaths,
-                    Error = $"JS REPL worker stdin failed: {ex.Message}. {stderr}".Trim()
-                };
+                return BuildEvalResult(
+                    ok: false,
+                    rawValue: null,
+                    error: $"JS REPL worker stdin failed: {ex.Message}. {stderr}".Trim());
             }
 
-            while (true)
+            var inFlightRpcs = new List<Task>();
+            string? rpcFatalError = null;
+
+            try
             {
-                string? line;
-                try
+                while (true)
                 {
-                    line = await _stdout!.ReadLineAsync(linkedCts.Token).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    Reset();
-                    return new JsEvalResult
+                    if (Volatile.Read(ref rpcFatalError) != null)
                     {
-                        Ok = false,
-                        Output = string.Join("\n", outputs),
-                        ImagePaths = imagePaths,
-                        Error = ct.IsCancellationRequested
-                            ? "JS cell cancelled. Worker was reset cleanly."
-                            : $"JS cell timed out after {timeoutMs}ms. Worker was reset cleanly."
-                    };
-                }
-                catch (Exception ex) when (ex is IOException or ObjectDisposedException)
-                {
-                    string stderr = GetStderrTail();
-                    Reset();
-                    return new JsEvalResult
-                    {
-                        Ok = false,
-                        Output = string.Join("\n", outputs),
-                        ImagePaths = imagePaths,
-                        Error = $"JS REPL worker stdout failed: {ex.Message}. {stderr}".Trim()
-                    };
-                }
+                        Reset();
+                        return BuildEvalResult(ok: false, rawValue: null, error: rpcFatalError);
+                    }
 
-                if (line == null)
-                {
-                    string stderr = GetStderrTail();
-                    Reset();
-                    return new JsEvalResult
-                    {
-                        Ok = false,
-                        Output = string.Join("\n", outputs),
-                        ImagePaths = imagePaths,
-                        Error = $"JS REPL worker exited unexpectedly. {stderr}".Trim()
-                    };
-                }
-
-                JsonObject? msgObj;
-                try
-                {
-                    msgObj = JsonNode.Parse(line) as JsonObject;
-                }
-                catch
-                {
-                    continue;
-                }
-                if (msgObj == null) continue;
-
-                string? type = TryGetString(msgObj, "type");
-                if (type == "write")
-                {
-                    string txt = TryGetString(msgObj, "text") ?? "";
-                    outputs.Add(txt);
-                }
-                else if (type == "emit_image")
-                {
-                    TryProcessEmitImage(msgObj, imagePaths, outputs);
-                }
-                else if (type == "rpc")
-                {
-                    int reqId = TryGetInt(msgObj, "reqId") ?? 0;
-                    string method = TryGetString(msgObj, "method") ?? "";
-
+                    string? line;
                     try
                     {
-                        if (!msgObj.TryGetPropertyValue("args", out var argsNode) || argsNode == null)
-                        {
-                            await HandleRpcAsync(reqId, method, new JsonObject(), linkedCts.Token).ConfigureAwait(false);
-                        }
-                        else if (argsNode is JsonObject rpcArgs)
-                        {
-                            await HandleRpcAsync(reqId, method, rpcArgs, linkedCts.Token).ConfigureAwait(false);
-                        }
-                        else
-                        {
-                            await SendRpcErrorAsync(
-                                reqId,
-                                $"Invalid RPC args for '{method}': expected a JSON object.",
-                                linkedCts.Token).ConfigureAwait(false);
-                        }
+                        line = await _stdout!.ReadLineAsync(rpcCts.Token).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException)
                     {
                         Reset();
-                        return new JsEvalResult
-                        {
-                            Ok = false,
-                            Output = string.Join("\n", outputs),
-                            ImagePaths = imagePaths,
-                            Error = ct.IsCancellationRequested
-                                ? "JS cell cancelled during RPC. Worker was reset cleanly."
-                                : $"JS cell timed out after {timeoutMs}ms during RPC '{method}'. Worker was reset cleanly."
-                        };
+                        if (Volatile.Read(ref rpcFatalError) != null)
+                            return BuildEvalResult(ok: false, rawValue: null, error: rpcFatalError);
+                        return BuildEvalResult(
+                            ok: false,
+                            rawValue: null,
+                            error: ct.IsCancellationRequested
+                                ? "JS cell cancelled. Worker was reset cleanly."
+                                : $"JS cell timed out after {timeoutMs}ms. Worker was reset cleanly.");
                     }
                     catch (Exception ex) when (ex is IOException or ObjectDisposedException)
                     {
                         string stderr = GetStderrTail();
                         Reset();
-                        return new JsEvalResult
+                        return BuildEvalResult(
+                            ok: false,
+                            rawValue: null,
+                            error: $"JS REPL worker stdout failed: {ex.Message}. {stderr}".Trim());
+                    }
+
+                    if (line == null)
+                    {
+                        string stderr = GetStderrTail();
+                        Reset();
+                        return BuildEvalResult(
+                            ok: false,
+                            rawValue: null,
+                            error: $"JS REPL worker exited unexpectedly. {stderr}".Trim());
+                    }
+
+                    JsonObject? msgObj;
+                    try
+                    {
+                        msgObj = JsonNode.Parse(line) as JsonObject;
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+                    if (msgObj == null) continue;
+
+                    string? type = TryGetString(msgObj, "type");
+                    if (type == "write")
+                    {
+                        string txt = TryGetString(msgObj, "text") ?? "";
+                        if (bufferedWriteChars < MaxBufferedOutputChars)
                         {
-                            Ok = false,
-                            Output = string.Join("\n", outputs),
-                            ImagePaths = imagePaths,
-                            Error = $"JS REPL worker IPC failed during RPC '{method}': {ex.Message}. {stderr}".Trim()
-                        };
+                            int remaining = MaxBufferedOutputChars - bufferedWriteChars;
+                            if (txt.Length <= remaining)
+                            {
+                                outputs.Add(txt);
+                                bufferedWriteChars += txt.Length + 1;
+                            }
+                            else
+                            {
+                                outputs.Add(txt[..remaining]);
+                                bufferedWriteChars = MaxBufferedOutputChars;
+                                droppedWriteChars += txt.Length - remaining;
+                            }
+                        }
+                        else
+                        {
+                            droppedWriteChars += txt.Length + 1;
+                        }
+                    }
+                    else if (type == "emit_image")
+                    {
+                        TryProcessEmitImage(msgObj, imagePaths, outputs);
+                    }
+                    else if (type == "rpc")
+                    {
+                        int reqId = TryGetInt(msgObj, "reqId") ?? 0;
+                        string method = TryGetString(msgObj, "method") ?? "";
+                        JsonNode? argsNode = null;
+                        msgObj.TryGetPropertyValue("args", out argsNode);
+
+                        // Dispatch RPC off the stdout-reader loop so background worker writes cannot deadlock the pipe.
+                        var rpcTask = Task.Run(async () =>
+                        {
+                            bool rpcLockHeld = false;
+                            try
+                            {
+                                await _rpcDispatchLock.WaitAsync(rpcCts.Token).ConfigureAwait(false);
+                                rpcLockHeld = true;
+
+                                if (argsNode == null)
+                                {
+                                    await HandleRpcAsync(reqId, method, new JsonObject(), rpcCts.Token).ConfigureAwait(false);
+                                }
+                                else if (argsNode is JsonObject rpcArgs)
+                                {
+                                    await HandleRpcAsync(reqId, method, rpcArgs, rpcCts.Token).ConfigureAwait(false);
+                                }
+                                else
+                                {
+                                    await SendRpcErrorAsync(
+                                        reqId,
+                                        $"Invalid RPC args for '{method}': expected a JSON object.",
+                                        rpcCts.Token).ConfigureAwait(false);
+                                }
+                            }
+                            catch (OperationCanceledException)
+                            {
+                                // Handled by outer timeout/cancellation loop.
+                            }
+                            catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+                            {
+                                string stderr = GetStderrTail();
+                                Interlocked.CompareExchange(
+                                    ref rpcFatalError,
+                                    $"JS REPL worker IPC failed during RPC '{method}': {ex.Message}. {stderr}".Trim(),
+                                    null);
+                                try { rpcCts.Cancel(); } catch { }
+                            }
+                            finally
+                            {
+                                if (rpcLockHeld)
+                                {
+                                    try { _rpcDispatchLock.Release(); } catch (ObjectDisposedException) { }
+                                }
+                            }
+                        });
+                        inFlightRpcs.Add(rpcTask);
+                    }
+                    else if (type == "eval_result")
+                    {
+                        int? returnedIntId = TryGetInt(msgObj, "id");
+                        string? returnedIdStr = returnedIntId?.ToString() ?? TryGetString(msgObj, "id");
+                        if (!string.Equals(returnedIdStr, evalId.ToString(), StringComparison.Ordinal))
+                        {
+                            if (returnedIntId.HasValue && returnedIntId.Value < evalId)
+                                continue;
+
+                            Reset();
+                            return BuildEvalResult(
+                                ok: false,
+                                rawValue: null,
+                                error: $"JS REPL protocol desync: expected eval_result id {evalId}, received '{returnedIdStr ?? "null"}'. Worker was reset cleanly.");
+                        }
+
+                        bool ok = TryGetBool(msgObj, "ok") ?? false;
+                        bool fatal = TryGetBool(msgObj, "fatal") ?? false;
+                        var result = BuildEvalResult(
+                            ok: ok,
+                            rawValue: TryGetString(msgObj, "value"),
+                            error: TryGetString(msgObj, "error"));
+                        if (fatal)
+                        {
+                            Reset();
+                        }
+                        return result;
                     }
                 }
-                else if (type == "eval_result")
+            }
+            finally
+            {
+                try { rpcCts.Cancel(); } catch { }
+                if (inFlightRpcs.Count > 0)
                 {
-                    int? returnedIntId = TryGetInt(msgObj, "id");
-                    string? returnedIdStr = returnedIntId?.ToString() ?? TryGetString(msgObj, "id");
-                    if (!string.Equals(returnedIdStr, evalId.ToString(), StringComparison.Ordinal))
+                    try
                     {
-                        if (returnedIntId.HasValue && returnedIntId.Value < evalId)
-                            continue;
-
-                        Reset();
-                        return new JsEvalResult
-                        {
-                            Ok = false,
-                            Output = string.Join("\n", outputs),
-                            ImagePaths = imagePaths,
-                            Error = $"JS REPL protocol desync: expected eval_result id {evalId}, received '{returnedIdStr ?? "null"}'. Worker was reset cleanly."
-                        };
+                        await Task.WhenAll(inFlightRpcs).WaitAsync(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false);
                     }
-
-                    bool ok = TryGetBool(msgObj, "ok") ?? false;
-                    return new JsEvalResult
-                    {
-                        Ok = ok,
-                        Output = string.Join("\n", outputs),
-                        Value = TryGetString(msgObj, "value"),
-                        Error = TryGetString(msgObj, "error"),
-                        ImagePaths = imagePaths
-                    };
+                    catch { }
                 }
             }
         }
         finally
         {
-            _evalLock.Release();
+            if (lockAcquired)
+            {
+                try { _evalLock.Release(); } catch (ObjectDisposedException) { }
+            }
         }
     }
 
@@ -954,8 +1132,7 @@ public sealed class JsReplHost : IDisposable
 
     private static bool HasReparsePoint(string fullFilePath, string? boundaryDirWithTrailingSep)
     {
-        var fileAttrs = File.GetAttributes(fullFilePath);
-        if ((fileAttrs & FileAttributes.ReparsePoint) != 0)
+        if (ScreenCapture.IsForbiddenReparsePoint(fullFilePath))
             return true;
 
         string? stopBoundary = !string.IsNullOrEmpty(boundaryDirWithTrailingSep)
@@ -963,32 +1140,20 @@ public sealed class JsReplHost : IDisposable
             : null;
 
         string? dir = Path.GetDirectoryName(fullFilePath);
-        if (stopBoundary == null)
-        {
-            if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
-            {
-                var dirAttrs = File.GetAttributes(dir);
-                if ((dirAttrs & FileAttributes.ReparsePoint) != 0)
-                    return true;
-            }
-            return false;
-        }
-
         while (!string.IsNullOrEmpty(dir))
         {
-            if (Directory.Exists(dir))
-            {
-                var dirAttrs = File.GetAttributes(dir);
-                if ((dirAttrs & FileAttributes.ReparsePoint) != 0)
-                    return true;
-            }
+            if (ScreenCapture.IsForbiddenReparsePoint(dir))
+                return true;
 
             string normalizedDir = dir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            if (string.Equals(normalizedDir, stopBoundary, StringComparison.OrdinalIgnoreCase))
-                break;
+            if (stopBoundary != null)
+            {
+                if (string.Equals(normalizedDir, stopBoundary, StringComparison.OrdinalIgnoreCase))
+                    break;
 
-            if (!normalizedDir.StartsWith(stopBoundary + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-                break;
+                if (!normalizedDir.StartsWith(stopBoundary + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                    break;
+            }
 
             string? parent = Path.GetDirectoryName(normalizedDir);
             if (string.IsNullOrEmpty(parent) || string.Equals(parent, normalizedDir, StringComparison.OrdinalIgnoreCase))
@@ -1040,6 +1205,26 @@ public sealed class JsReplHost : IDisposable
         return full + Path.DirectorySeparatorChar;
     }
 
+    private async Task WriteStdinLineAsync(string jsonLine, CancellationToken ct)
+    {
+        bool stdinLockHeld = false;
+        await _stdinLock.WaitAsync(ct).ConfigureAwait(false);
+        stdinLockHeld = true;
+        try
+        {
+            var stdin = _stdin ?? throw new ObjectDisposedException(nameof(_stdin));
+            await stdin.WriteLineAsync(jsonLine).ConfigureAwait(false);
+            await stdin.FlushAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (stdinLockHeld)
+            {
+                try { _stdinLock.Release(); } catch (ObjectDisposedException) { }
+            }
+        }
+    }
+
     private async Task SendRpcErrorAsync(int reqId, string errorMessage, CancellationToken ct)
     {
         var reply = new JsonObject
@@ -1049,8 +1234,7 @@ public sealed class JsReplHost : IDisposable
             ["ok"] = false,
             ["error"] = errorMessage
         };
-        await _stdin!.WriteLineAsync(reply.ToJsonString(JsonOpts)).ConfigureAwait(false);
-        await _stdin.FlushAsync(ct).ConfigureAwait(false);
+        await WriteStdinLineAsync(reply.ToJsonString(JsonOpts), ct).ConfigureAwait(false);
     }
 
     private async Task HandleRpcAsync(int reqId, string method, JsonObject args, CancellationToken ct)
@@ -1083,8 +1267,7 @@ public sealed class JsReplHost : IDisposable
             };
         }
 
-        await _stdin!.WriteLineAsync(reply.ToJsonString(JsonOpts)).ConfigureAwait(false);
-        await _stdin.FlushAsync(ct).ConfigureAwait(false);
+        await WriteStdinLineAsync(reply.ToJsonString(JsonOpts), ct).ConfigureAwait(false);
     }
 
     private async Task<object?> DispatchSkyRpcAsync(string method, JsonObject args, CancellationToken ct)
@@ -1122,14 +1305,15 @@ public sealed class JsReplHost : IDisposable
                     includeText: Bool(args, "include_text", true),
                     includeOcr: Bool(args, "include_ocr", false),
                     annotate: Bool(args, "annotate", false),
-                    maxElements: Int(args, "max_elements", 300),
-                    maxWidth: Int(args, "max_width", 1440),
+                    maxElements: Int(args, "max_elements", UiaEngine.DefaultMaxElements),
+                    maxWidth: Int(args, "max_width", ScreenCapture.DefaultWindowMaxWidth),
                     includePopups: Bool(args, "include_popups", true),
                     preferWgc: Bool(args, "prefer_wgc", true),
                     format: Str(args, "format"),
                     quality: Int(args, "quality", 85),
                     ct: ct,
-                    ocrLanguage: Str(args, "ocr_lang")).ConfigureAwait(false);
+                    ocrLanguage: Str(args, "ocr_lang"),
+                    includeBounds: Bool(args, "include_bounds", false)).ConfigureAwait(false);
                 RecordScreenshots(stateRes.Screenshots);
                 return stateRes;
             }
@@ -1235,7 +1419,7 @@ public sealed class JsReplHost : IDisposable
             case "scroll":
             {
                 var actionRes = await _svc.ScrollAsync(
-                    NullLong(args, "window_id"), Dbl(args, "x", 0), Dbl(args, "y", 0),
+                    NullLong(args, "window_id"), ReqDbl(args, "x"), ReqDbl(args, "y"),
                     Int(args, "scroll_x", 0), Int(args, "scroll_y", 0),
                     Str(args, "screenshot_id"), Str(args, "refresh") ?? "none",
                     Int(args, "settle_ms", 180), ct).ConfigureAwait(false);
@@ -1246,8 +1430,8 @@ public sealed class JsReplHost : IDisposable
             case "drag":
             {
                 var actionRes = await _svc.DragAsync(
-                    NullLong(args, "window_id"), Dbl(args, "from_x", 0), Dbl(args, "from_y", 0),
-                    Dbl(args, "to_x", 0), Dbl(args, "to_y", 0),
+                    NullLong(args, "window_id"), ReqDbl(args, "from_x"), ReqDbl(args, "from_y"),
+                    ReqDbl(args, "to_x"), ReqDbl(args, "to_y"),
                     Str(args, "screenshot_id"), Str(args, "button") ?? "left",
                     Int(args, "duration_ms", 280), Str(args, "refresh") ?? "none",
                     Int(args, "settle_ms", 180), ct).ConfigureAwait(false);
@@ -1277,16 +1461,22 @@ public sealed class JsReplHost : IDisposable
 
             case "screenshot":
             {
+                var curtain = _svc.Windows.DetectScreenCurtain();
                 var shot = _svc.Capture.CaptureDesktop(
                     _svc.State, NullInt(args, "monitor_index"),
                     Bool(args, "grid", false), Bool(args, "cursor", true),
-                    Int(args, "max_width", 1600), Str(args, "output_path"),
+                    Int(args, "max_width", ScreenCapture.DefaultDesktopMaxWidth), Str(args, "output_path"),
                     Str(args, "format"), Int(args, "quality", 85));
                 RecordScreenshotInfo(shot);
+                string? warning = curtain != null
+                    ? $"{curtain.Provider} Screen Curtain ({curtain.Process}) is active, so full-desktop capture sees the black privacy curtain. Use computer_get_window_state to inspect individual windows privately without disabling Screen Curtain."
+                    : null;
                 return new
                 {
                     screenshot = shot,
-                    monitors = _svc.Capture.ListMonitors()
+                    monitors = _svc.Capture.ListMonitors(),
+                    screenCurtain = curtain,
+                    warning
                 };
             }
 
@@ -1313,6 +1503,84 @@ public sealed class JsReplHost : IDisposable
             default:
                 throw new ArgumentException($"Unknown sky RPC method: {method}");
         }
+    }
+
+    internal static string CapTextWithHeadTail(
+        string? text,
+        int maxChars,
+        out bool truncated,
+        out int omittedChars,
+        int extraDroppedChars = 0)
+    {
+        int safeExtra = Math.Max(0, extraDroppedChars);
+        if (string.IsNullOrEmpty(text))
+        {
+            if (safeExtra <= 0)
+            {
+                truncated = false;
+                omittedChars = 0;
+                return "";
+            }
+
+            truncated = true;
+            omittedChars = safeExtra;
+            string emptyMarker = $"... [truncated {omittedChars} chars; write only essential fields or inspect selectively] ...";
+            return emptyMarker.Length <= maxChars ? emptyMarker : emptyMarker[..Math.Max(0, maxChars)];
+        }
+
+        if (text.Length <= maxChars && safeExtra <= 0)
+        {
+            truncated = false;
+            omittedChars = 0;
+            return text;
+        }
+
+        truncated = true;
+        if (maxChars < 120)
+        {
+            int keep = Math.Max(0, Math.Min(maxChars, text.Length));
+            omittedChars = (text.Length - keep) + safeExtra;
+            return text[..keep];
+        }
+
+        int approxOmitted = Math.Max(1, text.Length - maxChars) + safeExtra;
+        string marker = $"\n... [truncated {approxOmitted} chars; write only essential fields or inspect selectively] ...\n";
+        int budget = Math.Max(0, maxChars - marker.Length);
+        int headLen = (int)(budget * 0.7);
+        int tailLen = budget - headLen;
+        if (headLen + tailLen > text.Length)
+        {
+            headLen = Math.Min(headLen, text.Length);
+            tailLen = Math.Min(tailLen, text.Length - headLen);
+        }
+
+        omittedChars = Math.Max(0, text.Length - (headLen + tailLen)) + safeExtra;
+        marker = $"\n... [truncated {omittedChars} chars; write only essential fields or inspect selectively] ...\n";
+        budget = Math.Max(0, maxChars - marker.Length);
+        headLen = (int)(budget * 0.7);
+        tailLen = budget - headLen;
+        if (headLen + tailLen > text.Length)
+        {
+            headLen = Math.Min(headLen, text.Length);
+            tailLen = Math.Min(tailLen, text.Length - headLen);
+        }
+
+        omittedChars = Math.Max(0, text.Length - (headLen + tailLen)) + safeExtra;
+        marker = $"\n... [truncated {omittedChars} chars; write only essential fields or inspect selectively] ...\n";
+        if (headLen + marker.Length + tailLen > maxChars)
+        {
+            int over = (headLen + marker.Length + tailLen) - maxChars;
+            int trimTail = Math.Min(tailLen, over);
+            tailLen -= trimTail;
+            over -= trimTail;
+            if (over > 0) headLen = Math.Max(0, headLen - over);
+            omittedChars = Math.Max(0, text.Length - (headLen + tailLen)) + safeExtra;
+        }
+
+        return string.Concat(
+            text.AsSpan(0, headLen),
+            marker,
+            tailLen > 0 ? text.AsSpan(text.Length - tailLen, tailLen) : ReadOnlySpan<char>.Empty);
     }
 
     private static string Truncate(string? value, int maxLen)
@@ -1399,6 +1667,9 @@ public sealed class JsReplHost : IDisposable
 
     private static double Dbl(JsonObject o, string k, double d) => NullDbl(o, k) ?? d;
 
+    private static double ReqDbl(JsonObject o, string k) =>
+        NullDbl(o, k) ?? throw new ArgumentException($"Missing '{k}'");
+
     private static double? NullDbl(JsonObject o, string k)
     {
         if (!o.TryGetPropertyValue(k, out var node) || node == null) return null;
@@ -1431,7 +1702,11 @@ public sealed class JsReplHost : IDisposable
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
         Reset();
         _evalLock.Dispose();
+        _stdinLock.Dispose();
+        _rpcDispatchLock.Dispose();
     }
 }

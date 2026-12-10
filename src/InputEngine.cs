@@ -641,7 +641,7 @@ public sealed class InputEngine : IDisposable
             for (int i = pressedMods.Count - 1; i >= 0; i--)
             {
                 var held = pressedMods[i];
-                try { SendKeyEvent(held.Vk, held.Extended, keyUp: true, useScanCode: held.UseScanCode); }
+                try { ReleaseHeldKey(held); }
                 catch { UntrackHeldKey(held); }
             }
         }
@@ -735,7 +735,9 @@ public sealed class InputEngine : IDisposable
         }
 
         string normMethod = (method ?? "auto").Trim().ToLowerInvariant();
-        bool isAuto = normMethod is not ("unicode" or "clipboard");
+        if (normMethod is not ("" or "auto" or "unicode" or "clipboard"))
+            throw new ArgumentException($"Invalid typing method '{method}'. Supported: auto, unicode, clipboard.");
+        bool isAuto = normMethod is "" or "auto";
 
         string effectiveMethod;
         if (sensitive)
@@ -1043,7 +1045,11 @@ public sealed class InputEngine : IDisposable
 
         bool hasInsert = resolvedKeys.Any(k => k.Vk == 0x2D);   // VK_INSERT (NVDA / Sense Reader modifier)
         bool hasCapsLock = resolvedKeys.Any(k => k.Vk == 0x14); // VK_CAPITAL (NVDA laptop modifier)
-        if (hasInsert || hasCapsLock)
+        bool isStandardInsertCopyPaste =
+            resolvedKeys.Count == 2 &&
+            resolvedKeys[1].Vk == 0x2D &&
+            resolvedKeys[0].Vk is 0x11 or 0xA2 or 0xA3 or 0x10 or 0xA0 or 0xA1;
+        if ((hasInsert && !isStandardInsertCopyPaste) || hasCapsLock)
         {
             string modName = hasInsert ? "Insert" : "CapsLock";
             return $"Blocked screen-reader modifier chord ({modName}+<key> is reserved for NVDA / Sense Reader commands such as Insert+Q, Insert+N, Insert+A, or NVDA+Ctrl+Esc). " +
@@ -1128,7 +1134,7 @@ public sealed class InputEngine : IDisposable
                 var held = pressed[i];
                 try
                 {
-                    SendKeyEvent(held.Vk, held.Extended, keyUp: true, useScanCode: held.UseScanCode);
+                    ReleaseHeldKey(held);
                 }
                 catch
                 {
@@ -1350,6 +1356,44 @@ public sealed class InputEngine : IDisposable
         else TrackHeldKey(entry);
 
         return entry;
+    }
+
+    private void ReleaseHeldKey(HeldKeyEntry held)
+    {
+        uint flags = KEYEVENTF_KEYUP;
+        if (held.Extended) flags |= KEYEVENTF_EXTENDEDKEY;
+        ushort outVk = held.Vk;
+        if (held.UseScanCode && held.Scan != 0)
+        {
+            flags |= KEYEVENTF_SCANCODE;
+            outVk = 0;
+        }
+
+        var inputs = new[]
+        {
+            new INPUT
+            {
+                type = INPUT_KEYBOARD,
+                U = new InputUnion
+                {
+                    ki = new KEYBDINPUT
+                    {
+                        wVk = outVk,
+                        wScan = held.Scan,
+                        dwFlags = flags
+                    }
+                }
+            }
+        };
+
+        try
+        {
+            SendInputsOrThrow(inputs, "key_up");
+        }
+        finally
+        {
+            UntrackHeldKey(held);
+        }
     }
 
     private void SendMouseEvent(int normX, int normY, uint flags, string action = "mouse_event")

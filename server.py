@@ -185,32 +185,48 @@ def run_with_job(cmd: list[str], env: dict[str, str] | None = None) -> int:
             except OSError as exc:
                 sys.stderr.write(f"Warning: could not assign child to Job Object: {exc}\n")
 
-        def _handle_term(signum, frame):
-            if proc is not None and proc.poll() is None:
+        def _graceful_stop(child: subprocess.Popen, wait_timeout: float = 2.0) -> None:
+            if child.poll() is not None:
+                return
+            # On Windows, proc.terminate() calls TerminateProcess immediately, bypassing child
+            # shutdown hooks (ReleaseAllHeldInputs). Close stdin first so the MCP server can
+            # drain on EOF and release held inputs cleanly before falling back to terminate/kill.
+            if child.stdin is not None:
                 try:
-                    proc.terminate()
+                    child.stdin.close()
+                except OSError:
+                    pass
+            try:
+                child.wait(timeout=wait_timeout)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+            try:
+                child.terminate()
+                child.wait(timeout=1.5)
+            except Exception:
+                try:
+                    child.kill()
                 except OSError:
                     pass
 
-        for sig_name in ("SIGTERM", "SIGINT"):
-            sig = getattr(signal, sig_name, None)
-            if sig is not None:
-                try:
-                    signal.signal(sig, _handle_term)
-                except (ValueError, OSError):
-                    pass
+        def _handle_sigterm(signum, frame):
+            if proc is not None and proc.poll() is None:
+                _graceful_stop(proc, wait_timeout=2.0)
+
+        # Register SIGTERM handler; keep SIGINT flowing into KeyboardInterrupt so Ctrl+C
+        # runs graceful shutdown instead of calling TerminateProcess directly on Windows.
+        sigterm = getattr(signal, "SIGTERM", None)
+        if sigterm is not None:
+            try:
+                signal.signal(sigterm, _handle_sigterm)
+            except (ValueError, OSError):
+                pass
 
         return proc.wait()
     except KeyboardInterrupt:
         if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=3)
-            except Exception:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+            _graceful_stop(proc, wait_timeout=2.0)
         return 130
     finally:
         if proc is not None and proc.poll() is None:

@@ -41,6 +41,9 @@ public sealed class ScreenCapture : IDisposable
     private const int DefaultMaxRetainedTempFiles = 80;
     private const int MaxRegionDimension = 2200;
     private const int MDT_EFFECTIVE_DPI = 0;
+    internal const int DefaultWindowMaxWidth = 1280;
+    internal const int DefaultDesktopMaxWidth = 1280;
+    internal const string DefaultImageFormat = "jpeg";
 
     private static readonly IntPtr INVALID_HANDLE_VALUE = new(-1);
     private const uint IO_REPARSE_TAG_ONEDRIVE = 0x80000021;
@@ -294,7 +297,7 @@ public sealed class ScreenCapture : IDisposable
         return reparseTag == IO_REPARSE_TAG_ONEDRIVE || (reparseTag & 0xFFFF0FFF) == 0x9000001A;
     }
 
-    private static bool IsForbiddenReparsePoint(string fullPath)
+    internal static bool IsForbiddenReparsePoint(string fullPath)
     {
         string trimmed = fullPath.TrimEnd('\\', '/');
         if (trimmed.Length <= 2) return false; // Drive root like "C:"
@@ -403,7 +406,7 @@ public sealed class ScreenCapture : IDisposable
     internal static string NormalizeImageFormat(string? format)
     {
         if (string.IsNullOrWhiteSpace(format))
-            return "png";
+            return DefaultImageFormat;
 
         string norm = format.Trim().ToLowerInvariant();
         return norm switch
@@ -512,7 +515,7 @@ public sealed class ScreenCapture : IDisposable
         string? curDir = Path.GetDirectoryName(fullPath);
         while (!string.IsNullOrEmpty(curDir))
         {
-            if (Directory.Exists(curDir) && IsForbiddenReparsePoint(curDir))
+            if (IsForbiddenReparsePoint(curDir))
             {
                 throw new ArgumentException(
                     $"output_path parent directory '{curDir}' is a symlink, junction, or reparse point and is not allowed.");
@@ -828,11 +831,12 @@ public sealed class ScreenCapture : IDisposable
         int cropW = Math.Clamp(extRect.Width, 1, winRect.Width - cropX);
         int cropH = Math.Clamp(extRect.Height, 1, winRect.Height - cropY);
 
-        ScreenCurtainInfo? curtainInfo = screenCurtainActive == false ? null : _windowManager.DetectScreenCurtain();
+        ScreenCurtainInfo? curtainInfo = screenCurtainActive == false ? null : _windowManager.DetectScreenCurtain(hwnd.ToInt64());
         bool curtainOn = screenCurtainActive ?? (curtainInfo != null);
 
         Bitmap? uniformWgcFallback = null;
         RECT uniformWgcOrigin = extRect;
+        Bitmap? uniformPwFallback = null;
 
         // Tier 1: Windows.Graphics.Capture (WGC)
         if (preferWgc && _wgc.IsSupported)
@@ -920,6 +924,7 @@ public sealed class ScreenCapture : IDisposable
                         if (!analysis.IsAllTransparent && !analysis.IsUniformColor)
                         {
                             uniformWgcFallback?.Dispose();
+                            uniformPwFallback?.Dispose();
                             return new RawCaptureResult
                             {
                                 Bitmap = cropped,
@@ -931,11 +936,19 @@ public sealed class ScreenCapture : IDisposable
                                 Warnings = warnings
                             };
                         }
-                        cropped.Dispose();
+                        if (!analysis.IsAllTransparent && analysis.IsUniformColor && uniformPwFallback == null)
+                        {
+                            uniformPwFallback = cropped;
+                        }
+                        else
+                        {
+                            cropped.Dispose();
+                        }
                     }
                     catch
                     {
-                        cropped.Dispose();
+                        if (!ReferenceEquals(cropped, uniformPwFallback))
+                            cropped.Dispose();
                         throw;
                     }
                 }
@@ -943,6 +956,7 @@ public sealed class ScreenCapture : IDisposable
             catch (OperationCanceledException)
             {
                 uniformWgcFallback?.Dispose();
+                uniformPwFallback?.Dispose();
                 throw;
             }
             catch { }
@@ -981,6 +995,7 @@ public sealed class ScreenCapture : IDisposable
         {
             if (uniformWgcFallback != null)
             {
+                uniformPwFallback?.Dispose();
                 warnings.Add(
                     "Screen Curtain is active; skipped Tier-3 screen_fallback (which would capture the black privacy curtain) and preserved the WGC frame.");
                 return new RawCaptureResult
@@ -989,6 +1004,21 @@ public sealed class ScreenCapture : IDisposable
                     OriginRect = uniformWgcOrigin,
                     VisibleBounds = extRect,
                     Method = "wgc",
+                    ScreenCurtainActive = true,
+                    ScreenCurtain = curtainInfo,
+                    Warnings = warnings
+                };
+            }
+            if (uniformPwFallback != null)
+            {
+                warnings.Add(
+                    "Screen Curtain is active; skipped Tier-3 screen_fallback (which would capture the black privacy curtain) and preserved the PrintWindow frame.");
+                return new RawCaptureResult
+                {
+                    Bitmap = uniformPwFallback,
+                    OriginRect = extRect,
+                    VisibleBounds = extRect,
+                    Method = "print_window",
                     ScreenCurtainActive = true,
                     ScreenCurtain = curtainInfo,
                     Warnings = warnings
@@ -1011,6 +1041,7 @@ public sealed class ScreenCapture : IDisposable
 
         if (uniformWgcFallback != null && anyOccluded)
         {
+            uniformPwFallback?.Dispose();
             warnings.Add(
                 $"Target window is occluded by {(string.IsNullOrEmpty(occluderDesc) ? "another window" : occluderDesc)}; preserved WGC frame instead of running Tier-3 screen_fallback so the occluding window is not captured.");
             return new RawCaptureResult
@@ -1026,9 +1057,27 @@ public sealed class ScreenCapture : IDisposable
             };
         }
 
+        if (uniformPwFallback != null && anyOccluded)
+        {
+            warnings.Add(
+                $"Target window is occluded by {(string.IsNullOrEmpty(occluderDesc) ? "another window" : occluderDesc)}; preserved PrintWindow frame instead of running Tier-3 screen_fallback so the occluding window is not captured.");
+            return new RawCaptureResult
+            {
+                Bitmap = uniformPwFallback,
+                OriginRect = extRect,
+                VisibleBounds = extRect,
+                Method = "print_window",
+                OccludedFallback = false,
+                ScreenCurtainActive = false,
+                ScreenCurtain = null,
+                Warnings = warnings
+            };
+        }
+
         if (fullyOccluded && !allowOccludedScreenFallback)
         {
             uniformWgcFallback?.Dispose();
+            uniformPwFallback?.Dispose();
             warnings.Add(
                 $"Window {hwnd.ToInt64()} is occluded by {(string.IsNullOrEmpty(occluderDesc) ? "another window" : occluderDesc)} and both non-intrusive WGC and PrintWindow capture failed; skipped Tier-3 screen_fallback to avoid returning pixels/OCR from the occluding window. Call computer_activate_window to bring the window to the front and retry.");
             return new RawCaptureResult
@@ -1056,23 +1105,39 @@ public sealed class ScreenCapture : IDisposable
             }
 
             var analysis = AnalyzeBitmapBlank(fallback);
-            if (uniformWgcFallback != null)
+            if (uniformWgcFallback != null || uniformPwFallback != null)
             {
                 if (!analysis.IsAllTransparent && !analysis.IsUniformColor)
                 {
-                    uniformWgcFallback.Dispose();
+                    uniformWgcFallback?.Dispose();
                     uniformWgcFallback = null;
+                    uniformPwFallback?.Dispose();
+                    uniformPwFallback = null;
                 }
                 else
                 {
                     fallback.Dispose();
                     fallback = null;
+                    if (uniformWgcFallback != null)
+                    {
+                        uniformPwFallback?.Dispose();
+                        return new RawCaptureResult
+                        {
+                            Bitmap = uniformWgcFallback,
+                            OriginRect = uniformWgcOrigin,
+                            VisibleBounds = extRect,
+                            Method = "wgc",
+                            ScreenCurtainActive = false,
+                            ScreenCurtain = null,
+                            Warnings = warnings
+                        };
+                    }
                     return new RawCaptureResult
                     {
-                        Bitmap = uniformWgcFallback,
-                        OriginRect = uniformWgcOrigin,
+                        Bitmap = uniformPwFallback,
+                        OriginRect = extRect,
                         VisibleBounds = extRect,
-                        Method = "wgc",
+                        Method = "print_window",
                         ScreenCurtainActive = false,
                         ScreenCurtain = null,
                         Warnings = warnings
@@ -1108,6 +1173,7 @@ public sealed class ScreenCapture : IDisposable
         {
             fallback?.Dispose();
             uniformWgcFallback?.Dispose();
+            uniformPwFallback?.Dispose();
             throw;
         }
         catch (Exception ex)
@@ -1115,12 +1181,26 @@ public sealed class ScreenCapture : IDisposable
             fallback?.Dispose();
             if (uniformWgcFallback != null)
             {
+                uniformPwFallback?.Dispose();
                 return new RawCaptureResult
                 {
                     Bitmap = uniformWgcFallback,
                     OriginRect = uniformWgcOrigin,
                     VisibleBounds = extRect,
                     Method = "wgc",
+                    ScreenCurtainActive = false,
+                    ScreenCurtain = null,
+                    Warnings = warnings
+                };
+            }
+            if (uniformPwFallback != null)
+            {
+                return new RawCaptureResult
+                {
+                    Bitmap = uniformPwFallback,
+                    OriginRect = extRect,
+                    VisibleBounds = extRect,
+                    Method = "print_window",
                     ScreenCurtainActive = false,
                     ScreenCurtain = null,
                     Warnings = warnings
@@ -1143,7 +1223,7 @@ public sealed class ScreenCapture : IDisposable
     public async Task<(ScreenshotInfo? Info, CachedScreenshot? Cached)> CaptureWindowAsync(
         WindowInfo win,
         SessionState state,
-        int maxWidth = 1440,
+        int maxWidth = DefaultWindowMaxWidth,
         int zIndex = 0,
         bool isPopup = false,
         IReadOnlyList<CachedElement>? annotateElements = null,
@@ -1456,7 +1536,7 @@ public sealed class ScreenCapture : IDisposable
         int? monitorIndex = null,
         bool drawGrid = false,
         bool drawCursor = true,
-        int maxWidth = 1600,
+        int maxWidth = DefaultDesktopMaxWidth,
         string? outputPath = null,
         string? format = null,
         int quality = 85,
@@ -1676,7 +1756,25 @@ public sealed class ScreenCapture : IDisposable
             : resolvedOutputPath!;
 
         string? dir = Path.GetDirectoryName(savePath);
+        if (!isTempFile)
+        {
+            // Re-validate immediately before directory creation and write to narrow TOCTOU window.
+            if (IsForbiddenReparsePoint(savePath))
+                throw new InvalidOperationException("output_path became a symlink, junction, or forbidden reparse point before write.");
+            string? checkDir = dir;
+            while (!string.IsNullOrEmpty(checkDir))
+            {
+                if (IsForbiddenReparsePoint(checkDir))
+                    throw new InvalidOperationException($"output_path ancestor '{checkDir}' became a forbidden reparse point before write.");
+                string? parent = Path.GetDirectoryName(checkDir);
+                if (string.Equals(parent, checkDir, StringComparison.OrdinalIgnoreCase))
+                    break;
+                checkDir = parent;
+            }
+        }
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        if (!isTempFile && IsForbiddenReparsePoint(savePath))
+            throw new InvalidOperationException("output_path became a symlink, junction, or forbidden reparse point before write.");
 
         File.WriteAllBytes(savePath, encodedBytes);
 

@@ -17,10 +17,14 @@ public sealed class McpServer : IDisposable
     private readonly JsReplHost _repl;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly SemaphoreSlim _toolLock = new(1, 1);
-    private readonly ConcurrentDictionary<string, CancellationTokenSource> _activeRequests = new();
+    private readonly object _activeReqLock = new();
+    private readonly Dictionary<string, List<CancellationTokenSource>> _activeRequests = new(StringComparer.Ordinal);
     private readonly object _inflightLock = new();
     private readonly HashSet<Task> _inflightTasks = new();
     private volatile bool _stdoutBroken;
+    private int _disposed;
+
+    private const string LatestSupportedProtocolVersion = "2025-06-18";
 
     private static readonly HashSet<string> SupportedProtocolVersions = new(StringComparer.Ordinal)
     {
@@ -68,6 +72,13 @@ public sealed class McpServer : IDisposable
         "computer_wait"
     };
 
+    private static readonly HashSet<string> LockFreeReadOnlyTools = new(StringComparer.Ordinal)
+    {
+        "computer_list_apps",
+        "computer_list_windows",
+        "computer_get_window"
+    };
+
     private sealed class UnknownToolException : Exception
     {
         public UnknownToolException(string toolName) : base($"Unknown tool: {toolName}") { }
@@ -85,55 +96,60 @@ public sealed class McpServer : IDisposable
         [
           {
             "name": "computer_list_apps",
-            "description": "List installed Windows apps (Start Menu & Store/UWP) and currently running apps, including each app's open targetable windows. Read-only and non-intrusive (does not touch focus, mouse, or clipboard).",
+            "description": "List installed and running Windows apps with open targetable windows.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "inputSchema": {
               "type": "object",
               "properties": {
-                "query": { "type": "string", "description": "Optional case-insensitive filter matching app displayName, id, or open window titles." },
-                "include_installed": { "type": "boolean", "default": true, "description": "Include non-running installed Windows apps from AppsFolder (default: true). Set false for fastest running-only inventory." }
+                "query": { "type": "string", "description": "Case-insensitive filter on displayName, id, or window titles." },
+                "include_installed": { "type": "boolean", "default": true, "description": "Include non-running installed apps (false for fastest running-only list)." }
               }
             }
           },
           {
             "name": "computer_launch_app",
-            "description": "Launch a verified Windows app by canonical app id from computer_list_apps (Start Menu / Store AUMID) or an explicit local non-interpreter .exe path (blocks scripts/shells/UNC paths), wait asynchronously (cancellable) for its attributed window(s), and return launched status and opened window(s).",
+            "description": "Launch a verified Windows app by app id from computer_list_apps or local non-interpreter .exe path and wait for its window.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true },
             "inputSchema": {
               "type": "object",
               "properties": {
-                "app": { "type": "string", "description": "Canonical app id from computer_list_apps, or verified local .exe path (e.g. 'notepad.exe')." },
-                "arguments": { "type": "string", "description": "Optional command-line arguments when launching a local .exe." },
-                "wait_ms": { "type": "integer", "default": 3000, "description": "Max milliseconds to wait for the app window to appear (default: 3000)." }
+                "app": { "type": "string", "description": "App id from computer_list_apps or local .exe path." },
+                "arguments": { "type": "string", "description": "Optional CLI arguments for local .exe." },
+                "wait_ms": { "type": "integer", "default": 3000, "description": "Max ms to wait for window." }
               },
               "required": ["app"]
             }
           },
           {
             "name": "computer_list_windows",
-            "description": "List currently open, visible, non-cloaked targetable Windows desktop windows with id (HWND), app, displayName, pid, title, bounds, minimized/foreground/isElevated/isSystemOverlay state, ownerWindowId, and top-level screenCurtain detection status (Sense Reader / NVDA). Read-only and non-intrusive.",
+            "description": "List visible targetable Windows desktop windows with HWND id, bounds, state, isElevated, and screenCurtain status.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "inputSchema": {
               "type": "object",
               "properties": {
-                "query": { "type": "string", "description": "Optional substring filter on title, displayName, or app." },
-                "pid": { "type": "integer", "description": "Optional process ID filter (matches unwrapped UWP app PIDs too)." },
+                "query": { "type": "string", "description": "Substring filter on title, displayName, or app." },
+                "pid": { "type": "integer", "description": "Optional process ID filter." },
                 "include_minimized": { "type": "boolean", "default": true },
-                "include_system_overlays": { "type": "boolean", "default": false, "description": "Include Windows system overlays such as Toast notifications, Quick Settings, system tray, and untitled modal alerts (default: false)." }
+                "include_system_overlays": { "type": "boolean", "default": false, "description": "Include Toast notifications, Quick Settings, tray popups, and untitled alerts." }
               }
             }
           },
           {
             "name": "computer_get_window",
-            "description": "Rehydrate and verify a previously returned window by its numeric window_id (checks it still exists and returns fresh bounds, title, foreground, and isElevated state).",
+            "description": "Verify a window by numeric window_id and return fresh bounds, title, foreground, and isElevated state.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "inputSchema": {
               "type": "object",
               "properties": {
-                "window_id": { "type": "integer", "description": "Window id returned by computer_list_apps or computer_list_windows." }
+                "window_id": { "type": "integer", "description": "Window id from computer_list_apps or computer_list_windows." }
               },
               "required": ["window_id"]
             }
           },
           {
             "name": "computer_activate_window",
-            "description": "Restore (if minimized) and bring an open, visible, responsive window to the foreground, reporting accurate isForeground status. Fails cleanly on hung, hidden, or cloaked windows.",
+            "description": "Restore if minimized and bring a visible responsive window to the foreground.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "inputSchema": {
               "type": "object",
               "properties": {
@@ -144,61 +160,65 @@ public sealed class McpServer : IDisposable
           },
           {
             "name": "computer_get_window_state",
-            "description": "Non-intrusively capture a point-in-time snapshot of a specific window (or foreground window if omitted) without stealing focus or moving the mouse. Uses 3-tier occluded-safe capture (WGC -> PrintWindow -> occlusion-gated screen fallback; never runs CopyFromScreen under Screen Curtain or full occlusion), returns inline MCP images with screenshots[].id, UIA v3 indexed accessibility tree ([0..N], password-redacted [password], focusedElement, selectedElements, selectedText, documentText), optional clean pre-annotation lossless Korean/English Windows OCR, imeState, screenCurtain status, and warnings.",
+            "description": "Capture a window snapshot without stealing focus: screenshots[].id, UIA3 [element_index] tree (passwords redacted), optional Windows OCR, imeState, and screenCurtain.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "inputSchema": {
               "type": "object",
               "properties": {
-                "window_id": { "type": "integer", "description": "Target window id (recommended). Omit to inspect the current foreground window." },
-                "include_screenshot": { "type": "boolean", "default": true, "description": "Capture occluded-safe window screenshot (+ optional owned popups/menus) and return inline images with screenshots[].id (default: true)." },
-                "include_text": { "type": "boolean", "default": true, "description": "Capture UIA3 accessibility tree with sequential [element_index] ids (default: true). Set false for games/canvas to save latency." },
-                "include_ocr": { "type": "boolean", "default": false, "description": "Run built-in Windows OCR on the clean pre-annotation lossless screenshot." },
-                "ocr_lang": { "type": "string", "description": "Optional BCP-47 OCR language tag (e.g. 'ko-KR', 'ko', 'en-US'). Defaults to Korean ('ko-KR') when installed, else user profile language." },
-                "annotate": { "type": "boolean", "default": false, "description": "Overlay subtle numbered [idx] Set-of-Marks badges on interactive UIA elements (OCR still runs on clean pre-annotation pixels)." },
-                "include_popups": { "type": "boolean", "default": true, "description": "Also capture owned/transient popups and menus attached to the target window (default: true)." },
-                "prefer_wgc": { "type": "boolean", "default": true, "description": "Prefer Windows.Graphics.Capture (WGC) for DirectX/GPU/occluded windows before PrintWindow (default: true)." },
-                "max_elements": { "type": "integer", "default": 300 },
-                "max_width": { "type": "integer", "default": 1440 },
-                "format": { "type": "string", "enum": ["png", "jpeg"], "default": "png", "description": "Image encoding format ('png' or 'jpeg')." },
-                "quality": { "type": "integer", "default": 85, "description": "JPEG quality (30-100, default: 85) when format is 'jpeg'." }
+                "window_id": { "type": "integer", "description": "Target window id (omit for foreground)." },
+                "include_screenshot": { "type": "boolean", "default": true, "description": "Return inline window screenshot(s) (false for fast UIA-only)." },
+                "include_text": { "type": "boolean", "default": true, "description": "Return UIA3 tree with [element_index] (false for games/canvas)." },
+                "include_bounds": { "type": "boolean", "default": false, "description": "Include (x,y,wxh) bounds on UIA lines." },
+                "include_ocr": { "type": "boolean", "default": false, "description": "Run built-in Windows OCR on lossless pixels." },
+                "ocr_lang": { "type": "string", "description": "BCP-47 OCR tag (e.g. 'ko-KR', 'en-US')." },
+                "annotate": { "type": "boolean", "default": false, "description": "Overlay [idx] badges on screenshot." },
+                "include_popups": { "type": "boolean", "default": true, "description": "Also capture owned popups/menus." },
+                "prefer_wgc": { "type": "boolean", "default": true },
+                "max_elements": { "type": "integer", "default": 150 },
+                "max_width": { "type": "integer", "default": 1280 },
+                "format": { "type": "string", "enum": ["png", "jpeg"], "default": "jpeg" },
+                "quality": { "type": "integer", "default": 85 }
               }
             }
           },
           {
             "name": "computer_inspect_region",
-            "description": "Crop a specific region of a window at FULL native physical resolution (via WGC/PrintWindow without stealing focus; never runs CopyFromScreen under Screen Curtain or full occlusion), upscale with aspect-preserving zoom (<=2200px), run built-in Korean/English Windows OCR on the lossless crop, and return camelCase metadata (screenshot.id, ocr, ocrText, ocrLanguage, screenCurtain, warnings) plus inline zoomed image.",
+            "description": "Crop and upscale a window region at native resolution with optional Korean/English Windows OCR; returns screenshot.id and ocrText.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "inputSchema": {
               "type": "object",
               "properties": {
-                "window_id": { "type": "integer", "description": "Target window id (omit for foreground window)." },
-                "region": { "type": "string", "description": "Strict named preset: 'top_left', 'top_right', 'bottom_left', 'bottom_right', 'top', 'hud_top', 'bottom', 'dialog_bottom', 'subtitle', 'left', 'right', 'center', 'minimap_tr', 'minimap_br', 'minimap_tl', 'minimap_bl', 'full'." },
-                "x": { "type": "number", "description": "Custom region left (pixels or normalized 0.0-1.0 when all four x,y,width,height <= 1.0). All four custom values must be supplied together." },
-                "y": { "type": "number", "description": "Custom region top." },
-                "width": { "type": "number", "description": "Custom region width." },
-                "height": { "type": "number", "description": "Custom region height." },
-                "zoom": { "type": "number", "default": 2.0, "description": "Aspect-preserving upscale factor (0.5-4.0, default: 2.0)." },
-                "include_ocr": { "type": "boolean", "default": true, "description": "Run Korean/English Windows OCR on the lossless zoomed crop (default: true)." },
-                "ocr_lang": { "type": "string", "description": "Optional BCP-47 OCR language tag (e.g. 'ko-KR', 'en-US')." },
+                "window_id": { "type": "integer", "description": "Target window id (omit for foreground)." },
+                "region": { "type": "string", "description": "Preset: 'top_left', 'top_right', 'bottom_left', 'bottom_right', 'top', 'hud_top', 'bottom', 'dialog_bottom', 'subtitle', 'left', 'right', 'center', 'minimap_tr', 'minimap_br', 'minimap_tl', 'minimap_bl', 'full'." },
+                "x": { "type": "number", "description": "Custom left (pixels or 0..1; supply x,y,width,height together)." },
+                "y": { "type": "number" },
+                "width": { "type": "number" },
+                "height": { "type": "number" },
+                "zoom": { "type": "number", "default": 2.0, "description": "Upscale factor (0.5-4.0)." },
+                "include_ocr": { "type": "boolean", "default": true },
+                "ocr_lang": { "type": "string" },
                 "prefer_wgc": { "type": "boolean", "default": true },
-                "format": { "type": "string", "enum": ["png", "jpeg"], "default": "png", "description": "Image encoding format ('png' or 'jpeg')." },
-                "quality": { "type": "integer", "default": 85, "description": "JPEG quality (30-100, default: 85) when format is 'jpeg'." }
+                "format": { "type": "string", "enum": ["png", "jpeg"], "default": "jpeg" },
+                "quality": { "type": "integer", "default": 85 }
               }
             }
           },
           {
             "name": "computer_click",
-            "description": "Click an indexed UIA element (requires window_id; validates live RuntimeId/TTL, attempts pure UIA Invoke/Toggle/Select/Expand FIRST without stealing focus — works offscreen and privately under Sense Reader Screen Curtain) OR click coordinates via screenshot_id (screenshots[].id / screenshot.id). Direct-clicks owned popups without dismissing menus, skips click-through overlays, rejects elevated UIPI targets and occluded/Screen Curtain physical clicks, and returns postActionSummary.",
+            "description": "Click a UIA element_index (requires window_id; tries UIA Invoke/Toggle/Select/Expand first without focus steal) or (x,y) via screenshot_id.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true },
             "inputSchema": {
               "type": "object",
               "properties": {
-                "window_id": { "type": "integer", "description": "Target window id (required when using element_index)." },
-                "element_index": { "type": "integer", "description": "Element index [N] from the latest computer_get_window_state accessibility tree (requires window_id)." },
-                "screenshot_id": { "type": "string", "description": "Image id from screenshots[].id (computer_get_window_state) or screenshot.id (computer_inspect_region / computer_screenshot)." },
+                "window_id": { "type": "integer", "description": "Required with element_index." },
+                "element_index": { "type": "integer", "description": "UIA [N] index from computer_get_window_state." },
+                "screenshot_id": { "type": "string", "description": "Image id from screenshots[].id or screenshot.id." },
                 "x": { "type": "number" },
                 "y": { "type": "number" },
                 "button": { "type": "string", "enum": ["left", "right", "middle"], "default": "left" },
                 "click_count": { "type": "integer", "default": 1 },
-                "modifiers": { "type": "array", "items": { "type": "string" }, "description": "Optional validated modifier keys: ctrl, shift, alt, win (and left/right variants)." },
-                "restore_focus": { "type": "boolean", "default": false, "description": "If true, restore focus to whichever window was active before this action." },
+                "modifiers": { "type": "array", "items": { "type": "string" }, "description": "ctrl, shift, alt, win." },
+                "restore_focus": { "type": "boolean", "default": false },
                 "refresh": { "type": "string", "enum": ["none", "text", "screenshot", "both"], "default": "none" },
                 "settle_ms": { "type": "integer", "default": 180 }
               }
@@ -206,15 +226,16 @@ public sealed class McpServer : IDisposable
           },
           {
             "name": "computer_set_value",
-            "description": "Replace the text/value of an indexed editable UIA element directly via UIA ValuePattern FIRST without stealing focus (instant, Korean/Unicode-safe, clipboard-free, Screen Curtain compatible). Falls back to verified-focus + editable-control + direct Unicode typing (never touches clipboard; verifies live UIA focus before Ctrl+A/Backspace).",
+            "description": "Set text of an indexed UIA element via UIA ValuePattern first (clipboard-free), with direct Unicode fallback; pass sensitive=true for passwords/tokens.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true },
             "inputSchema": {
               "type": "object",
               "properties": {
                 "window_id": { "type": "integer" },
                 "element_index": { "type": "integer" },
                 "value": { "type": "string" },
-                "sensitive": { "type": "boolean", "default": false, "description": "Mark input as sensitive (password/token/OTP); strictly forbids clipboard usage." },
-                "restore_focus": { "type": "boolean", "default": false, "description": "If true, restore focus to whichever window was active before this action." },
+                "sensitive": { "type": "boolean", "default": false, "description": "Forbid clipboard for passwords/tokens/OTPs." },
+                "restore_focus": { "type": "boolean", "default": false },
                 "refresh": { "type": "string", "enum": ["none", "text", "screenshot", "both"], "default": "none" },
                 "settle_ms": { "type": "integer", "default": 180 }
               },
@@ -223,7 +244,8 @@ public sealed class McpServer : IDisposable
           },
           {
             "name": "computer_type",
-            "description": "Type literal text into the focused element of a verified foreground window using Win32 SendInput KEYEVENTF_UNICODE (Korean/CJK/surrogate-pair safe). Pass sensitive=true for passwords/tokens to strictly forbid clipboard usage. In auto mode, avoids clobbering rich/OLE/oversized clipboards, uses an HWND_MESSAGE owner, and attaches Win+V/Cloud Clipboard exclusion flags.",
+            "description": "Type literal text into the focused control via Unicode SendInput (Korean/CJK safe). Pass sensitive=true for passwords/tokens to forbid clipboard.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true },
             "inputSchema": {
               "type": "object",
               "properties": {
@@ -232,8 +254,8 @@ public sealed class McpServer : IDisposable
                 "method": { "type": "string", "enum": ["auto", "unicode", "clipboard"], "default": "auto" },
                 "clear_first": { "type": "boolean", "default": false },
                 "press_enter": { "type": "boolean", "default": false },
-                "sensitive": { "type": "boolean", "default": false, "description": "Mark text as sensitive (password/token/OTP); forces direct Unicode SendInput and NEVER touches the clipboard." },
-                "restore_focus": { "type": "boolean", "default": false, "description": "If true, restore focus to whichever window was active before this action." },
+                "sensitive": { "type": "boolean", "default": false, "description": "Force direct Unicode input; never touch clipboard." },
+                "restore_focus": { "type": "boolean", "default": false },
                 "refresh": { "type": "string", "enum": ["none", "text", "screenshot", "both"], "default": "none" },
                 "settle_ms": { "type": "integer", "default": 180 }
               },
@@ -242,18 +264,19 @@ public sealed class McpServer : IDisposable
           },
           {
             "name": "computer_press_key",
-            "description": "Press a key or '+'-separated key chord via Win32 SendInput into a verified foreground window (60s total duration cap, cancellable). Supports standard names ('ctrl+s', 'ctrl++', 'hangul', 'hanja', 'enter', 'esc', 'up', 'w') and X11 keysyms. Blocks Sense Reader Screen Curtain toggle (Ctrl+Alt+\\) and NVDA/Sense Reader Insert+*/CapsLock+* chords unless allow_screen_reader_keys=true.",
+            "description": "Press a key or '+'-chord (e.g. 'ctrl+s', 'hangul', 'w'). Blocks screen-reader chords unless allow_screen_reader_keys=true.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true },
             "inputSchema": {
               "type": "object",
               "properties": {
                 "window_id": { "type": "integer" },
                 "key": { "type": "string" },
                 "repeat": { "type": "integer", "default": 1 },
-                "hold_ms": { "type": "integer", "default": 0, "description": "Duration in ms to hold key before release (0 = default: 15ms desktop / 65ms when scancode=true)." },
-                "scancode": { "type": "boolean", "default": false, "description": "Send pure hardware scan code (KEYEVENTF_SCANCODE, wVk=0) for games (DirectInput/RawInput/Unity/Unreal)." },
-                "interval_ms": { "type": "integer", "default": 45, "description": "Delay between repeats (ms)." },
-                "allow_screen_reader_keys": { "type": "boolean", "default": false, "description": "Allow blocked screen-reader chords (Ctrl+Alt+\\, Insert+*, CapsLock+*). Set true ONLY with explicit user permission." },
-                "restore_focus": { "type": "boolean", "default": false, "description": "If true, restore focus to whichever window was active before this action." },
+                "hold_ms": { "type": "integer", "default": 0 },
+                "scancode": { "type": "boolean", "default": false, "description": "Hardware scan codes for games." },
+                "interval_ms": { "type": "integer", "default": 45 },
+                "allow_screen_reader_keys": { "type": "boolean", "default": false, "description": "Allow Ctrl+Alt+\\, Insert+*, CapsLock+* only with user permission." },
+                "restore_focus": { "type": "boolean", "default": false },
                 "refresh": { "type": "string", "enum": ["none", "text", "screenshot", "both"], "default": "none" },
                 "settle_ms": { "type": "integer", "default": 180 }
               },
@@ -262,16 +285,17 @@ public sealed class McpServer : IDisposable
           },
           {
             "name": "computer_hold_key",
-            "description": "Continuously hold a single key or chord (e.g. 'w', 'shift+w', 'left', 'space') for duration_ms using hardware scan codes by default (cancellable, auto-releases on cancel/exit). Blocks Sense Reader/NVDA chords unless allow_screen_reader_keys=true.",
+            "description": "Hold a key or chord for duration_ms (30-15000, hardware scan codes by default). Blocks screen-reader chords unless allow_screen_reader_keys=true.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true },
             "inputSchema": {
               "type": "object",
               "properties": {
                 "window_id": { "type": "integer" },
-                "key": { "type": "string", "description": "Key or chord to hold (e.g. 'w', 'shift+w', 'up')." },
-                "duration_ms": { "type": "integer", "default": 500, "description": "Hold duration in ms (30-15000, default: 500)." },
-                "scancode": { "type": "boolean", "default": true, "description": "Use hardware scan codes (default: true for game compatibility)." },
-                "allow_screen_reader_keys": { "type": "boolean", "default": false, "description": "Allow blocked screen-reader chords (Ctrl+Alt+\\, Insert+*, CapsLock+*). Set true ONLY with explicit user permission." },
-                "restore_focus": { "type": "boolean", "default": false, "description": "If true, restore focus to whichever window was active before this action." },
+                "key": { "type": "string" },
+                "duration_ms": { "type": "integer", "default": 500 },
+                "scancode": { "type": "boolean", "default": true },
+                "allow_screen_reader_keys": { "type": "boolean", "default": false },
+                "restore_focus": { "type": "boolean", "default": false },
                 "refresh": { "type": "string", "enum": ["none", "text", "screenshot", "both"], "default": "none" },
                 "settle_ms": { "type": "integer", "default": 180 }
               },
@@ -280,15 +304,16 @@ public sealed class McpServer : IDisposable
           },
           {
             "name": "computer_mouse_relative",
-            "description": "Move the mouse by relative pixel deltas (dx, dy) without absolute cursor positioning, smoothly interpolated over steps (cancellable, UIPI & Screen Curtain checked). Built for turning 3D game cameras.",
+            "description": "Smoothly move the mouse by relative deltas (dx, dy) for 3D game cameras.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false },
             "inputSchema": {
               "type": "object",
               "properties": {
                 "window_id": { "type": "integer" },
-                "dx": { "type": "integer", "description": "Horizontal relative movement (+ right, - left)." },
-                "dy": { "type": "integer", "default": 0, "description": "Vertical relative movement (+ down, - up)." },
-                "steps": { "type": "integer", "default": 12, "description": "Interpolation steps (1-120)." },
-                "duration_ms": { "type": "integer", "default": 180, "description": "Total duration of smooth turn (ms)." },
+                "dx": { "type": "integer" },
+                "dy": { "type": "integer", "default": 0 },
+                "steps": { "type": "integer", "default": 12 },
+                "duration_ms": { "type": "integer", "default": 180 },
                 "refresh": { "type": "string", "enum": ["none", "text", "screenshot", "both"], "default": "none" },
                 "settle_ms": { "type": "integer", "default": 180 }
               },
@@ -297,7 +322,8 @@ public sealed class McpServer : IDisposable
           },
           {
             "name": "computer_scroll",
-            "description": "Scroll vertically and/or horizontally at a coordinate in a window (cancellable, UIPI/occlusion/Screen Curtain checked). Positive scroll_y scrolls DOWN, negative scrolls UP; positive scroll_x scrolls RIGHT, negative scrolls LEFT (120 = 1 notch).",
+            "description": "Scroll at (x, y) (+scroll_y down, -scroll_y up; +scroll_x right, -scroll_x left; 120 = 1 notch).",
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false },
             "inputSchema": {
               "type": "object",
               "properties": {
@@ -315,7 +341,8 @@ public sealed class McpServer : IDisposable
           },
           {
             "name": "computer_drag",
-            "description": "Smoothly drag the mouse from (from_x, from_y) to (to_x, to_y) in window-relative or screenshot coordinates (cancellable; verifies UIPI, Screen Curtain, and occlusion at both start and destination).",
+            "description": "Drag the mouse smoothly from (from_x, from_y) to (to_x, to_y) in window or screenshot coordinates.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true },
             "inputSchema": {
               "type": "object",
               "properties": {
@@ -335,7 +362,8 @@ public sealed class McpServer : IDisposable
           },
           {
             "name": "computer_secondary_action",
-            "description": "Invoke a native Windows UI Automation control pattern on an indexed element WITHOUT stealing focus when pure UIA succeeds (Screen Curtain safe): Invoke, Expand, Collapse, Toggle, Select, AddToSelection, RemoveFromSelection, Scroll Up, Scroll Down, Scroll Left, Scroll Right, ScrollIntoView, Focus, Raise (semantic focus/window raise, never right-click), ContextMenu, Increment, Decrement. Mouse fallbacks are blocked under Screen Curtain or occlusion.",
+            "description": "Invoke a UIA pattern on an indexed element: Invoke, Expand, Collapse, Toggle, Select, AddToSelection, RemoveFromSelection, Scroll Up/Down/Left/Right, ScrollIntoView, Focus, Raise, ContextMenu, Increment, Decrement.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true },
             "inputSchema": {
               "type": "object",
               "properties": {
@@ -350,47 +378,47 @@ public sealed class McpServer : IDisposable
           },
           {
             "name": "computer_sequence",
-            "description": "Execute a rapid deterministic sequence of actions (press_key, hold_key, mouse_relative, click, scroll, type, wait; max 200 steps, max 60000ms total, cancellable, foreground & UIPI verified) inside a single native call, reporting stepsExecuted and failedStepIndex on partial failure.",
+            "description": "Execute 1-200 deterministic steps (press_key, hold_key, mouse_relative, click, scroll, type, wait; max 60000ms) in one native call.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true },
             "inputSchema": {
               "type": "object",
               "properties": {
                 "window_id": { "type": "integer" },
-                "scancode": { "type": "boolean", "default": true, "description": "Default scancode mode for key steps in this sequence (default: true)." },
+                "scancode": { "type": "boolean", "default": true },
                 "steps": {
                   "type": "array",
-                  "description": "Ordered action steps (1-200 steps), e.g. [{type:'hold_key', key:'w', duration_ms:800}, {type:'press_key', key:'e'}, {type:'wait', ms:300}, {type:'mouse_relative', dx:240, dy:0}].",
                   "items": {
                     "type": "object",
                     "properties": {
                       "type": { "type": "string", "enum": ["press_key", "hold_key", "mouse_relative", "click", "scroll", "type", "wait"] },
-                      "key": { "type": "string", "description": "Key or chord for press_key / hold_key." },
-                      "keys": { "type": "string", "description": "Alias for key in press_key / hold_key." },
-                      "repeat": { "type": "integer", "description": "Repeat count (1-30) for press_key." },
-                      "interval_ms": { "type": "integer", "description": "Delay between repeats (ms) for press_key." },
-                      "duration_ms": { "type": "integer", "description": "Hold or move duration (ms) for hold_key / mouse_relative." },
-                      "hold_ms": { "type": "integer", "description": "Key hold duration (ms) for press_key / hold_key." },
-                      "scancode": { "type": "boolean", "description": "Per-step hardware scan code override for press_key / hold_key." },
-                      "allow_screen_reader_keys": { "type": "boolean", "description": "Opt-in for blocked screen-reader chords in press_key / hold_key." },
-                      "x": { "type": "number", "description": "X coordinate for click / scroll." },
-                      "y": { "type": "number", "description": "Y coordinate for click / scroll." },
-                      "element_index": { "type": "integer", "description": "UIA element index for click." },
-                      "screenshot_id": { "type": "string", "description": "Screenshot ID for click / scroll." },
-                      "dx": { "type": "integer", "description": "Relative X delta for mouse_relative." },
-                      "dy": { "type": "integer", "description": "Relative Y delta for mouse_relative." },
-                      "steps": { "type": "integer", "description": "Interpolation steps for mouse_relative." },
-                      "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button for click." },
-                      "click_count": { "type": "integer", "description": "Click count (1-3) for click." },
-                      "clicks": { "type": "integer", "description": "Alias for click_count in click, or wheel notch count in scroll." },
-                      "modifiers": { "type": "array", "items": { "type": "string" }, "description": "Modifier keys for click." },
-                      "text": { "type": "string", "description": "Text to type for type step." },
-                      "method": { "type": "string", "enum": ["auto", "unicode", "clipboard"], "description": "Typing method for type step." },
-                      "clear_first": { "type": "boolean", "description": "Select-all and clear before typing in type step." },
-                      "press_enter": { "type": "boolean", "description": "Press Enter after typing in type step." },
-                      "sensitive": { "type": "boolean", "description": "Forbid clipboard for sensitive text in type step." },
-                      "ms": { "type": "integer", "description": "Wait duration in ms (0-10000) for wait step." },
-                      "direction": { "type": "string", "enum": ["up", "down", "left", "right"], "description": "Scroll direction for scroll step." },
-                      "scroll_x": { "type": "integer", "description": "Horizontal wheel delta for scroll step." },
-                      "scroll_y": { "type": "integer", "description": "Vertical wheel delta for scroll step." }
+                      "key": { "type": "string" },
+                      "keys": { "type": "string" },
+                      "repeat": { "type": "integer" },
+                      "interval_ms": { "type": "integer" },
+                      "duration_ms": { "type": "integer" },
+                      "hold_ms": { "type": "integer" },
+                      "scancode": { "type": "boolean" },
+                      "allow_screen_reader_keys": { "type": "boolean" },
+                      "x": { "type": "number" },
+                      "y": { "type": "number" },
+                      "element_index": { "type": "integer" },
+                      "screenshot_id": { "type": "string" },
+                      "dx": { "type": "integer" },
+                      "dy": { "type": "integer" },
+                      "steps": { "type": "integer" },
+                      "button": { "type": "string", "enum": ["left", "right", "middle"] },
+                      "click_count": { "type": "integer" },
+                      "clicks": { "type": "integer" },
+                      "modifiers": { "type": "array", "items": { "type": "string" } },
+                      "text": { "type": "string" },
+                      "method": { "type": "string", "enum": ["auto", "unicode", "clipboard"] },
+                      "clear_first": { "type": "boolean" },
+                      "press_enter": { "type": "boolean" },
+                      "sensitive": { "type": "boolean" },
+                      "ms": { "type": "integer" },
+                      "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
+                      "scroll_x": { "type": "integer" },
+                      "scroll_y": { "type": "integer" }
                     },
                     "required": ["type"]
                   }
@@ -403,29 +431,32 @@ public sealed class McpServer : IDisposable
           },
           {
             "name": "computer_release_all_inputs",
-            "description": "Emergency recovery tool: immediately releases all currently held keyboard keys and mouse buttons tracked by ComputerUseServer (and optionally standard Left/Right Ctrl, Shift, Alt modifiers) to unstick inputs after interrupted automation.",
+            "description": "Emergency recovery: immediately cancels active requests and releases all tracked held keys and mouse buttons without waiting on the tool lock.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "inputSchema": {
               "type": "object",
               "properties": {
-                "release_common_modifiers": { "type": "boolean", "default": false, "description": "Also emit key-up for standard Left/Right Ctrl, Shift, Alt modifiers in addition to tracked held inputs (default: false)." }
+                "release_common_modifiers": { "type": "boolean", "default": false, "description": "Also release Left/Right Ctrl, Shift, Alt." }
               }
             }
           },
           {
             "name": "computer_js",
-            "description": "Execute JavaScript in a permission-isolated persistent Node.js REPL session (--permission/--experimental-permission, --disallow-code-generation-from-strings, primitive-only VM boundary, Win32 Job Object lifecycle) with globalThis.sky bound to this native Windows engine plus write(), emitImage() (restricted to registered screenshot_ids / process temp dir, <=6 images, <=10MB each), and sleep(). State stored on globalThis persists across calls.",
+            "description": "Run async JS in a persistent Node.js REPL with globalThis.sky, write(), emitImage(), sleep(). sky.* captures default to emit: false (pass emit: true or call emitImage()). Output/value capped at 16k/12k chars.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true },
             "inputSchema": {
               "type": "object",
               "properties": {
-                "code": { "type": "string", "description": "Async JavaScript cell (top-level await supported). Pre-bound globals: sky, write, emitImage, sleep, nodeRepl, console. Store persistent state on globalThis." },
-                "timeout_ms": { "type": "integer", "default": 30000, "description": "Max execution time in ms (1000-120000)." }
+                "code": { "type": "string", "description": "Async JS cell (top-level await). Store state on globalThis." },
+                "timeout_ms": { "type": "integer", "default": 30000, "description": "Timeout in ms (1000-120000)." }
               },
               "required": ["code"]
             }
           },
           {
             "name": "computer_js_reset",
-            "description": "Reset the persistent computer_js Node.js REPL session, clearing all globalThis JS variables without closing desktop apps or windows.",
+            "description": "Reset the persistent computer_js Node.js REPL worker and clear globalThis without closing desktop apps.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "inputSchema": {
               "type": "object",
               "properties": {}
@@ -433,23 +464,25 @@ public sealed class McpServer : IDisposable
           },
           {
             "name": "computer_screenshot",
-            "description": "Capture the full desktop or a specific monitor (multi-monitor aware). Returns inline MCP image + screenshot.id + saved path + monitors + screenCurtain + warning. Validates output_path (local allowed dirs only, no UNC/traversal/symlinks, extension matches format). Prefer computer_get_window_state or computer_inspect_region when targeting a specific window (especially under Screen Curtain).",
+            "description": "Capture the full desktop or a monitor (prefer computer_get_window_state/computer_inspect_region for single windows or under Screen Curtain).",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false },
             "inputSchema": {
               "type": "object",
               "properties": {
-                "monitor_index": { "type": "integer", "description": "Monitor index: omit for primary monitor, 0..N-1 for a specific monitor from monitors[], or -1 for all monitors (virtual desktop)." },
+                "monitor_index": { "type": "integer", "description": "Omit=primary, 0..N-1=specific monitor, -1=all monitors." },
                 "grid": { "type": "boolean", "default": false },
                 "cursor": { "type": "boolean", "default": true },
-                "max_width": { "type": "integer", "default": 1600 },
-                "output_path": { "type": "string", "description": "Optional local .png/.jpg/.jpeg path inside an allowed user directory (must match format when both are given)." },
-                "format": { "type": "string", "enum": ["png", "jpeg"], "description": "Image encoding format ('png' or 'jpeg'). When omitted with output_path, inferred from extension; defaults to 'png' otherwise." },
-                "quality": { "type": "integer", "default": 85, "description": "JPEG quality (30-100, default: 85) when format is 'jpeg'." }
+                "max_width": { "type": "integer", "default": 1280 },
+                "output_path": { "type": "string", "description": "Optional local .png/.jpg/.jpeg path in an allowed user directory." },
+                "format": { "type": "string", "enum": ["png", "jpeg"] },
+                "quality": { "type": "integer", "default": 85 }
               }
             }
           },
           {
             "name": "computer_wait",
-            "description": "Wait for a short duration (ms) OR poll until a window matching wait_for_window_title appears. Supports immediate cancellation via MCP notifications/cancelled.",
+            "description": "Wait for ms or poll until a window matching wait_for_window_title appears.",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "inputSchema": {
               "type": "object",
               "properties": {
@@ -478,10 +511,7 @@ public sealed class McpServer : IDisposable
         }
 
         // Stdin EOF: cancel ALL active inflight requests FIRST so no desktop input runs after client disconnect!
-        foreach (var kv in _activeRequests)
-        {
-            try { kv.Value.Cancel(); } catch { }
-        }
+        CancelAllActiveRequests();
 
         Task[] remaining;
         lock (_inflightLock)
@@ -577,16 +607,14 @@ public sealed class McpServer : IDisposable
 
                 string negotiated = clientProto != null && SupportedProtocolVersions.Contains(clientProto)
                     ? clientProto
-                    : "2024-11-05";
+                    : LatestSupportedProtocolVersion;
 
                 await WriteResponseAsync(id, new JsonObject
                 {
                     ["protocolVersion"] = negotiated,
                     ["capabilities"] = new JsonObject
                     {
-                        ["tools"] = new JsonObject(),
-                        ["resources"] = new JsonObject(),
-                        ["prompts"] = new JsonObject()
+                        ["tools"] = new JsonObject()
                     },
                     ["serverInfo"] = new JsonObject
                     {
@@ -605,9 +633,9 @@ public sealed class McpServer : IDisposable
                 if (paramsObj != null && paramsObj.TryGetPropertyValue("requestId", out var reqIdNode) && reqIdNode != null)
                 {
                     string? reqKey = NormalizeRequestIdKey(reqIdNode);
-                    if (reqKey != null && _activeRequests.TryGetValue(reqKey, out var cts))
+                    if (reqKey != null)
                     {
-                        try { cts.Cancel(); } catch { }
+                        CancelActiveRequest(reqKey);
                     }
                 }
                 return;
@@ -676,17 +704,48 @@ public sealed class McpServer : IDisposable
 
                 string reqKey = hasId ? (NormalizeRequestIdKey(id) ?? Guid.NewGuid().ToString("N")) : Guid.NewGuid().ToString("N");
                 var cts = new CancellationTokenSource();
-                _activeRequests[reqKey] = cts;
+                RegisterActiveRequest(reqKey, cts);
 
                 var task = Task.Run(async () =>
                 {
                     bool lockHeld = false;
                     try
                     {
-                        await _toolLock.WaitAsync(cts.Token).ConfigureAwait(false);
-                        lockHeld = true;
+                        JsonArray content;
+                        bool isError;
 
-                        var (content, isError) = await DispatchToolAsync(toolName, toolArgs, cts.Token).ConfigureAwait(false);
+                        if (string.Equals(toolName, "computer_release_all_inputs", StringComparison.Ordinal))
+                        {
+                            // Emergency fast-path: cancel all other active requests first, briefly wait up to 300ms
+                            // for _toolLock to drain so cancelled input loops can unwind cleanly, then release inputs regardless.
+                            int cancelledActiveRequests = CancelAllActiveRequests(except: cts);
+
+                            lockHeld = await _toolLock.WaitAsync(300, cts.Token).ConfigureAwait(false);
+
+                            bool releaseCommonModifiers = GetBool(toolArgs, "release_common_modifiers", false);
+                            var (keysReleased, mouseReleased) = _svc.Input.ReleaseAllHeldInputs(releaseCommonModifiers);
+                            content = new JsonArray();
+                            AddText(content, new
+                            {
+                                status = "ok",
+                                keysReleased,
+                                mouseButtonsReleased = mouseReleased,
+                                releasedCommonModifiers = releaseCommonModifiers,
+                                cancelledActiveRequests
+                            });
+                            isError = false;
+                        }
+                        else if (LockFreeReadOnlyTools.Contains(toolName))
+                        {
+                            (content, isError) = await DispatchToolAsync(toolName, toolArgs, cts.Token).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            await _toolLock.WaitAsync(cts.Token).ConfigureAwait(false);
+                            lockHeld = true;
+                            (content, isError) = await DispatchToolAsync(toolName, toolArgs, cts.Token).ConfigureAwait(false);
+                        }
+
                         if (hasId)
                         {
                             await WriteResponseAsync(id, new JsonObject
@@ -754,9 +813,11 @@ public sealed class McpServer : IDisposable
                     }
                     finally
                     {
-                        if (lockHeld) _toolLock.Release();
-                        // Compare CTS instance before removing so duplicate requestIds never delete a newer active CTS!
-                        _activeRequests.TryRemove(new KeyValuePair<string, CancellationTokenSource>(reqKey, cts));
+                        if (lockHeld)
+                        {
+                            try { _toolLock.Release(); } catch (ObjectDisposedException) { }
+                        }
+                        UnregisterActiveRequest(reqKey, cts);
                         cts.Dispose();
                     }
                 });
@@ -921,20 +982,21 @@ public sealed class McpServer : IDisposable
                 long? winId = GetNullableLong(args, "window_id");
                 bool incShot = GetBool(args, "include_screenshot", true);
                 bool incText = GetBool(args, "include_text", true);
+                bool incBounds = GetBool(args, "include_bounds", false);
                 bool incOcr = GetBool(args, "include_ocr", false);
                 string? ocrLang = GetString(args, "ocr_lang");
                 bool annotate = GetBool(args, "annotate", false);
                 bool incPopups = GetBool(args, "include_popups", true);
                 bool preferWgc = GetBool(args, "prefer_wgc", true);
-                int maxEl = GetInt(args, "max_elements", 300);
-                int maxW = GetInt(args, "max_width", 1440);
+                int maxEl = GetInt(args, "max_elements", UiaEngine.DefaultMaxElements);
+                int maxW = GetInt(args, "max_width", ScreenCapture.DefaultWindowMaxWidth);
                 string? format = GetString(args, "format");
                 int quality = GetInt(args, "quality", 85);
 
                 var state = await _svc.GetWindowStateAsync(
                     winId, incShot, incText, incOcr, annotate, maxEl, maxW,
                     includePopups: incPopups, preferWgc: preferWgc, format: format, quality: quality,
-                    ct: ct, ocrLanguage: ocrLang).ConfigureAwait(false);
+                    ct: ct, ocrLanguage: ocrLang, includeBounds: incBounds).ConfigureAwait(false);
                 AddText(content, state);
                 AppendScreenshotImages(content, state.Screenshots);
                 break;
@@ -1200,6 +1262,9 @@ public sealed class McpServer : IDisposable
                     }
                 }
 
+                var allWarnings = new List<string>(evalRes.Warnings);
+                allWarnings.AddRange(imageWarnings);
+
                 if (!evalRes.Ok)
                 {
                     isError = true;
@@ -1208,7 +1273,8 @@ public sealed class McpServer : IDisposable
                         status = "error",
                         output = string.IsNullOrEmpty(evalRes.Output) ? null : evalRes.Output,
                         message = evalRes.Error ?? "JS execution failed",
-                        emittedImages = 0
+                        emittedImages = 0,
+                        warnings = allWarnings.Count > 0 ? allWarnings : null
                     });
                 }
                 else
@@ -1219,7 +1285,7 @@ public sealed class McpServer : IDisposable
                         output = string.IsNullOrEmpty(evalRes.Output) ? null : evalRes.Output,
                         value = evalRes.Value,
                         emittedImages = imageBlocks.Count,
-                        warnings = imageWarnings.Count > 0 ? imageWarnings : null
+                        warnings = allWarnings.Count > 0 ? allWarnings : null
                     });
                     foreach (var blk in imageBlocks)
                         content.Add(blk);
@@ -1239,7 +1305,7 @@ public sealed class McpServer : IDisposable
                 int? monIdx = GetNullableInt(args, "monitor_index");
                 bool grid = GetBool(args, "grid", false);
                 bool cursor = GetBool(args, "cursor", true);
-                int maxW = GetInt(args, "max_width", 1600);
+                int maxW = GetInt(args, "max_width", ScreenCapture.DefaultDesktopMaxWidth);
                 string? outPath = GetString(args, "output_path");
                 // Pass nullable format so output_path extension auto-matching & contradiction checks work cleanly!
                 string? format = GetString(args, "format");
@@ -1300,6 +1366,12 @@ public sealed class McpServer : IDisposable
 
         try
         {
+            if (HasForbiddenReparsePointInPath(imgPath))
+            {
+                warning = $"Skipped image '{Path.GetFileName(imgPath)}': symlink or forbidden reparse point detected.";
+                return false;
+            }
+
             using var fs = new FileStream(imgPath, FileMode.Open, FileAccess.Read, FileShare.Read);
             if (fs.Length <= 0)
             {
@@ -1482,12 +1554,98 @@ public sealed class McpServer : IDisposable
         return list;
     }
 
+    private void RegisterActiveRequest(string reqKey, CancellationTokenSource cts)
+    {
+        lock (_activeReqLock)
+        {
+            if (!_activeRequests.TryGetValue(reqKey, out var list))
+            {
+                list = new List<CancellationTokenSource>(1);
+                _activeRequests[reqKey] = list;
+            }
+            list.Add(cts);
+        }
+    }
+
+    private void UnregisterActiveRequest(string reqKey, CancellationTokenSource cts)
+    {
+        lock (_activeReqLock)
+        {
+            if (_activeRequests.TryGetValue(reqKey, out var list))
+            {
+                list.Remove(cts);
+                if (list.Count == 0)
+                    _activeRequests.Remove(reqKey);
+            }
+        }
+    }
+
+    private void CancelActiveRequest(string reqKey)
+    {
+        List<CancellationTokenSource>? targets = null;
+        lock (_activeReqLock)
+        {
+            if (_activeRequests.TryGetValue(reqKey, out var list) && list.Count > 0)
+                targets = new List<CancellationTokenSource>(list);
+        }
+        if (targets == null) return;
+        foreach (var cts in targets)
+        {
+            try { cts.Cancel(); } catch { }
+        }
+    }
+
+    private int CancelAllActiveRequests(CancellationTokenSource? except = null)
+    {
+        var targets = new List<CancellationTokenSource>();
+        lock (_activeReqLock)
+        {
+            foreach (var list in _activeRequests.Values)
+            {
+                foreach (var cts in list)
+                {
+                    if (!ReferenceEquals(cts, except))
+                        targets.Add(cts);
+                }
+            }
+        }
+        int cancelled = 0;
+        foreach (var cts in targets)
+        {
+            try
+            {
+                cts.Cancel();
+                cancelled++;
+            }
+            catch { }
+        }
+        return cancelled;
+    }
+
+    private static bool HasForbiddenReparsePointInPath(string fullFilePath)
+    {
+        if (ScreenCapture.IsForbiddenReparsePoint(fullFilePath))
+            return true;
+
+        string? dir = Path.GetDirectoryName(fullFilePath);
+        while (!string.IsNullOrEmpty(dir))
+        {
+            if (ScreenCapture.IsForbiddenReparsePoint(dir))
+                return true;
+            string? parent = Path.GetDirectoryName(dir);
+            if (string.IsNullOrEmpty(parent) || string.Equals(parent, dir, StringComparison.OrdinalIgnoreCase))
+                break;
+            dir = parent;
+        }
+        return false;
+    }
+
     public void Dispose()
     {
-        foreach (var kv in _activeRequests)
-        {
-            try { kv.Value.Cancel(); } catch { }
-        }
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
+        CancelAllActiveRequests();
         try { _svc.Input.ReleaseAllHeldInputs(releaseCommonModifiers: false); } catch { }
         _repl.Dispose();
         _toolLock.Dispose();

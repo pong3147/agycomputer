@@ -606,6 +606,350 @@ rl.on("line", (line) => {
         }
     }
 
+    [Fact]
+    public async Task SkyBridgeDoesNotAutoEmitImagesByDefaultAndEmitsWhenOptedIn()
+    {
+        using var svc = new ComputerUseService();
+        using var repl = new JsReplHost(svc);
+
+        var defaultRes = await repl.EvalAsync("""
+const res = await sky.screenshot(null);
+return { id: res && res.screenshot ? res.screenshot.id : "" };
+""");
+        if (defaultRes.Ok)
+        {
+            Assert.Empty(defaultRes.ImagePaths);
+
+            var optInRes = await repl.EvalAsync("""
+const res = await sky.screenshot({ emit: true });
+return { id: res && res.screenshot ? res.screenshot.id : "" };
+""");
+            Assert.True(optInRes.Ok, optInRes.Error);
+            Assert.Single(optInRes.ImagePaths);
+        }
+
+        // Deterministic opt-in emitImage() check independent of desktop session availability.
+        Directory.CreateDirectory(ScreenCapture.TempDir);
+        string validPng = Path.Combine(ScreenCapture.TempDir, $"test_optin_{Guid.NewGuid():N}.png");
+        File.WriteAllBytes(validPng, MinimalValidPngHeader);
+        try
+        {
+            var explicitEmit = await repl.EvalAsync($"emitImage({System.Text.Json.JsonSerializer.Serialize(validPng)}); return 'ok';");
+            Assert.True(explicitEmit.Ok, explicitEmit.Error);
+            Assert.Single(explicitEmit.ImagePaths);
+            Assert.Equal(Path.GetFullPath(validPng), explicitEmit.ImagePaths[0]);
+        }
+        finally
+        {
+            try { if (File.Exists(validPng)) File.Delete(validPng); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task ReplCapsOversizedOutputAndReturnValueWithHeadTailAndWarnings()
+    {
+        using var svc = new ComputerUseService();
+        using var repl = new JsReplHost(svc);
+
+        var res = await repl.EvalAsync("""
+write("HEAD_MARKER_" + "A".repeat(40000) + "_TAIL_MARKER");
+return "VAL_HEAD_" + "B".repeat(30000) + "_VAL_TAIL";
+""");
+
+        Assert.True(res.Ok, res.Error);
+        Assert.True(res.OutputTruncated);
+        Assert.True(res.ValueTruncated);
+        Assert.True(res.Output.Length <= JsReplHost.MaxOutputCharsPerEval,
+            $"Output exceeded cap: {res.Output.Length} > {JsReplHost.MaxOutputCharsPerEval}");
+        Assert.NotNull(res.Value);
+        Assert.True(res.Value!.Length <= JsReplHost.MaxReturnValueCharsPerEval,
+            $"Value exceeded cap: {res.Value.Length} > {JsReplHost.MaxReturnValueCharsPerEval}");
+
+        Assert.Contains("HEAD_MARKER_", res.Output);
+        Assert.Contains("_TAIL_MARKER", res.Output);
+        Assert.Contains("truncated", res.Output, StringComparison.OrdinalIgnoreCase);
+
+        Assert.Contains("VAL_HEAD_", res.Value);
+        Assert.Contains("_VAL_TAIL", res.Value);
+        Assert.Contains("truncated", res.Value, StringComparison.OrdinalIgnoreCase);
+
+        Assert.True(res.Warnings.Count >= 2);
+    }
+
+    [Fact]
+    public void ResolveNodeExecutablePathIgnoresRelativePathEntriesAndHonorsEnvOverride()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"agy_node_resolve_{Guid.NewGuid():N}");
+        string fakePathDir = Path.Combine(tempRoot, "path_node");
+        string overrideDir = Path.Combine(tempRoot, "override_node");
+        Directory.CreateDirectory(fakePathDir);
+        Directory.CreateDirectory(overrideDir);
+
+        string pathNodeExe = Path.Combine(fakePathDir, "node.exe");
+        string overrideNodeExe = Path.Combine(overrideDir, "node.exe");
+        string nonExeFile = Path.Combine(overrideDir, "node.cmd");
+        File.WriteAllBytes(pathNodeExe, Array.Empty<byte>());
+        File.WriteAllBytes(overrideNodeExe, Array.Empty<byte>());
+        File.WriteAllText(nonExeFile, "@echo off\n");
+
+        try
+        {
+            // Relative PATH entries ('.', '.\', 'relative_dir') must be skipped in favor of absolute PATH entry.
+            string resolvedFromPath = JsReplHost.ResolveNodeExecutablePath(
+                envOverride: "",
+                pathEnv: $".;.\\;relative_dir;\\\\server\\share;{fakePathDir}",
+                allowWellKnownFallback: false);
+            Assert.Equal(Path.GetFullPath(pathNodeExe), resolvedFromPath);
+
+            // Explicit absolute .exe override wins over PATH.
+            string resolvedFromEnv = JsReplHost.ResolveNodeExecutablePath(
+                envOverride: overrideNodeExe,
+                pathEnv: fakePathDir,
+                allowWellKnownFallback: false);
+            Assert.Equal(Path.GetFullPath(overrideNodeExe), resolvedFromEnv);
+
+            // Invalid COMPUTER_JS_NODE values must fail closed (never silently fall back to PATH).
+            Assert.Throws<InvalidOperationException>(() =>
+                JsReplHost.ResolveNodeExecutablePath(envOverride: "node.exe", pathEnv: fakePathDir, allowWellKnownFallback: false));
+            Assert.Throws<InvalidOperationException>(() =>
+                JsReplHost.ResolveNodeExecutablePath(envOverride: @"\\server\share\node.exe", pathEnv: fakePathDir, allowWellKnownFallback: false));
+            Assert.Throws<InvalidOperationException>(() =>
+                JsReplHost.ResolveNodeExecutablePath(envOverride: nonExeFile, pathEnv: fakePathDir, allowWellKnownFallback: false));
+            Assert.Throws<FileNotFoundException>(() =>
+                JsReplHost.ResolveNodeExecutablePath(envOverride: Path.Combine(overrideDir, "missing_node.exe"), pathEnv: fakePathDir, allowWellKnownFallback: false));
+
+            // Empty / relative-only PATH with no fallback fails clearly.
+            Assert.Throws<InvalidOperationException>(() =>
+                JsReplHost.ResolveNodeExecutablePath(envOverride: "", pathEnv: ".;.\\;rel_only", allowWellKnownFallback: false));
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task LiveReplBlocksDynamicImportRealmLeakAndWrapperBreakout()
+    {
+        using var svc = new ComputerUseService();
+        using var repl = new JsReplHost(svc);
+
+        // 1. Dynamic import() must throw a VM-realm TypeError (never leak host-realm Error or prototype).
+        var impRes = await repl.EvalAsync("""
+            try {
+                await import("node:fs");
+                return { escaped: true };
+            } catch (e) {
+                const protoSame = Object.getPrototypeOf(Object.getPrototypeOf(e)) === Error.prototype;
+                return {
+                    escaped: false,
+                    name: e.name,
+                    sameRealmTypeError: e instanceof TypeError,
+                    protoSame,
+                    msg: String(e.message)
+                };
+            }
+            """, timeoutMs: 15000);
+        Assert.True(impRes.Ok, impRes.Error);
+        Assert.Contains("\"escaped\": false", impRes.Value ?? "");
+        Assert.Contains("\"sameRealmTypeError\": true", impRes.Value ?? "");
+        Assert.Contains("\"protoSame\": true", impRes.Value ?? "");
+
+        // 2. Wrapper syntax breakout attempts must fail compilation with SyntaxError without mutating globalThis.
+        string[] breakouts =
+        {
+            "}); globalThis.PWN_BREAKOUT = 1; (async () => {",
+            "}}); globalThis.PWN_BREAKOUT = 2; (async function () {{",
+            "}}); globalThis.PWN_BREAKOUT = 3; if (false) {{",
+            "}}); globalThis.PWN_BREAKOUT = 4; /*",
+            "}}); globalThis.PWN_BREAKOUT = 5; //"
+        };
+        foreach (string payload in breakouts)
+        {
+            var res = await repl.EvalAsync(payload, timeoutMs: 10000);
+            Assert.False(res.Ok, $"Expected breakout payload to be rejected: {payload}");
+            Assert.Contains("SyntaxError", res.Error ?? "", StringComparison.OrdinalIgnoreCase);
+        }
+
+        var checkPwn = await repl.EvalAsync("return typeof globalThis.PWN_BREAKOUT;", timeoutMs: 10000);
+        Assert.True(checkPwn.Ok, checkPwn.Error);
+        Assert.Equal("undefined", checkPwn.Value);
+    }
+
+    [Fact]
+    public async Task LiveReplIsolatesPriorCellTimerErrorsAndEnforcesTimerCap()
+    {
+        using var svc = new ComputerUseService();
+        using var repl = new JsReplHost(svc);
+
+        // Cell 1 schedules a timer that throws after Cell 1 has finished and while Cell 2 is running.
+        var cell1 = await repl.EvalAsync("""
+            setTimeout(() => { throw new Error("PRIOR_CELL_TIMER_BOOM"); }, 80);
+            return "cell1_done";
+            """, timeoutMs: 10000);
+        Assert.True(cell1.Ok, cell1.Error);
+
+        // Cell 2 waits past the timer fire time; foreign-cell timer error must NOT abort Cell 2.
+        var cell2 = await repl.EvalAsync("""
+            await sleep(220);
+            return "cell2_survived";
+            """, timeoutMs: 10000);
+        Assert.True(cell2.Ok, cell2.Error);
+        Assert.Equal("cell2_survived", cell2.Value);
+
+        // Timer cap (256) must reject excessive scheduling cleanly.
+        var capRes = await repl.EvalAsync("""
+            const ids = [];
+            try {
+                for (let i = 0; i < 270; i++) {
+                    ids.push(setTimeout(() => {}, 60000));
+                }
+                return "UNEXPECTED_SUCCESS";
+            } catch (e) {
+                for (const id of ids) clearTimeout(id);
+                return "CAPPED:" + e.message;
+            }
+            """, timeoutMs: 10000);
+        Assert.True(capRes.Ok, capRes.Error);
+        Assert.Contains("CAPPED:Too many active timers", capRes.Value ?? "");
+    }
+
+    [Fact]
+    public async Task LiveReplRequiresCoordinatesForScrollAndDragRpc()
+    {
+        using var svc = new ComputerUseService();
+        using var repl = new JsReplHost(svc);
+
+        var scrollRes = await repl.EvalAsync("""
+            try {
+                await sky.scroll({ scroll_y: 120 });
+                return "NO_ERROR";
+            } catch (e) {
+                return "ERR:" + e.message;
+            }
+            """, timeoutMs: 10000);
+        Assert.True(scrollRes.Ok, scrollRes.Error);
+        Assert.Contains("Missing 'x'", scrollRes.Value ?? "");
+
+        var dragRes = await repl.EvalAsync("""
+            try {
+                await sky.drag({ from_x: 10, from_y: 20 });
+                return "NO_ERROR";
+            } catch (e) {
+                return "ERR:" + e.message;
+            }
+            """, timeoutMs: 10000);
+        Assert.True(dragRes.Ok, dragRes.Error);
+        Assert.Contains("Missing 'to_x'", dragRes.Value ?? "");
+    }
+
+    [Fact]
+    public async Task LiveReplFetchBlocksLoopbackByDefaultAndAllowsWithPrivateOptIn()
+    {
+        string? prevAllowFetch = Environment.GetEnvironmentVariable("COMPUTER_JS_ALLOW_FETCH");
+        string? prevAllowPrivate = Environment.GetEnvironmentVariable("COMPUTER_JS_ALLOW_PRIVATE_FETCH");
+
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource();
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.Token.IsCancellationRequested)
+            {
+                try
+                {
+                    using var client = await listener.AcceptTcpClientAsync(serverCts.Token).ConfigureAwait(false);
+                    using var stream = client.GetStream();
+                    byte[] reqBuf = new byte[1024];
+                    int read = await stream.ReadAsync(reqBuf, serverCts.Token).ConfigureAwait(false);
+                    string reqText = System.Text.Encoding.ASCII.GetString(reqBuf, 0, read);
+                    if (reqText.StartsWith("GET /huge ", StringComparison.Ordinal))
+                    {
+                        byte[] hdrBytes = System.Text.Encoding.ASCII.GetBytes(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n");
+                        await stream.WriteAsync(hdrBytes, serverCts.Token).ConfigureAwait(false);
+                        byte[] chunk = new byte[64 * 1024];
+                        Array.Fill(chunk, (byte)'A');
+                        // Stream > 10 MB without Content-Length to exercise streaming cap
+                        for (int i = 0; i < 170; i++)
+                        {
+                            await stream.WriteAsync(chunk, serverCts.Token).ConfigureAwait(false);
+                        }
+                    }
+                    else
+                    {
+                        byte[] body = System.Text.Encoding.UTF8.GetBytes("HELLO_LOCAL_LOOPBACK");
+                        string headers = $"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n";
+                        byte[] hdrBytes = System.Text.Encoding.ASCII.GetBytes(headers);
+                        await stream.WriteAsync(hdrBytes, serverCts.Token).ConfigureAwait(false);
+                        await stream.WriteAsync(body, serverCts.Token).ConfigureAwait(false);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch { }
+            }
+        });
+
+        try
+        {
+            // Case 1: COMPUTER_JS_ALLOW_FETCH=1 without COMPUTER_JS_ALLOW_PRIVATE_FETCH must block 127.0.0.1.
+            Environment.SetEnvironmentVariable("COMPUTER_JS_ALLOW_FETCH", "1");
+            Environment.SetEnvironmentVariable("COMPUTER_JS_ALLOW_PRIVATE_FETCH", null);
+            using (var svc1 = new ComputerUseService())
+            using (var repl1 = new JsReplHost(svc1))
+            {
+                var blocked = await repl1.EvalAsync($$"""
+                    try {
+                        await fetch("http://127.0.0.1:{{port}}/test");
+                        return "ALLOWED";
+                    } catch (e) {
+                        return "BLOCKED:" + e.message;
+                    }
+                    """, timeoutMs: 15000);
+                Assert.True(blocked.Ok, blocked.Error);
+                Assert.Contains("BLOCKED:", blocked.Value ?? "");
+                Assert.Contains("COMPUTER_JS_ALLOW_PRIVATE_FETCH=1", blocked.Value ?? "");
+            }
+
+            // Case 2: With COMPUTER_JS_ALLOW_PRIVATE_FETCH=1, loopback fetch succeeds and >10MB streaming response is rejected.
+            Environment.SetEnvironmentVariable("COMPUTER_JS_ALLOW_PRIVATE_FETCH", "1");
+            using (var svc2 = new ComputerUseService())
+            using (var repl2 = new JsReplHost(svc2))
+            {
+                var allowed = await repl2.EvalAsync($$"""
+                    const r = await fetch("http://127.0.0.1:{{port}}/test");
+                    return await r.text();
+                    """, timeoutMs: 15000);
+                Assert.True(allowed.Ok, allowed.Error);
+                Assert.Equal("HELLO_LOCAL_LOOPBACK", allowed.Value);
+
+                var huge = await repl2.EvalAsync($$"""
+                    try {
+                        await fetch("http://127.0.0.1:{{port}}/huge");
+                        return "HUGE_ALLOWED";
+                    } catch (e) {
+                        return "HUGE_BLOCKED:" + e.message;
+                    }
+                    """, timeoutMs: 15000);
+                Assert.True(huge.Ok, huge.Error);
+                Assert.Contains("HUGE_BLOCKED:", huge.Value ?? "");
+                Assert.Contains("exceeded maximum allowed size", huge.Value ?? "", StringComparison.OrdinalIgnoreCase);
+            }
+        }
+        finally
+        {
+            serverCts.Cancel();
+            listener.Stop();
+            try { await serverTask.WaitAsync(TimeSpan.FromSeconds(2)); } catch { }
+            Environment.SetEnvironmentVariable("COMPUTER_JS_ALLOW_FETCH", prevAllowFetch);
+            Environment.SetEnvironmentVariable("COMPUTER_JS_ALLOW_PRIVATE_FETCH", prevAllowPrivate);
+        }
+    }
+
     private static int FindUnusedPid()
     {
         for (int candidate = 9_999_000; candidate < 9_999_999; candidate += 4)

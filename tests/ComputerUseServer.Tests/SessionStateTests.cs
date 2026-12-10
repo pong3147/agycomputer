@@ -231,4 +231,54 @@ public class SessionStateTests
             try { if (Directory.Exists(externalDir)) Directory.Delete(externalDir, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public void SaveObservationWithPreserveExistingElementsKeepsUiaCacheAndOriginalElementTtl()
+    {
+        using var state = new SessionState();
+        var originalCapturedAt = DateTime.UtcNow.AddSeconds(-25);
+        var initialObs = MakeObs(state, 555, "SubmitButton");
+        initialObs.CapturedAtUtc = originalCapturedAt;
+        initialObs.ElementsCapturedAtUtc = originalCapturedAt;
+        initialObs.Elements[0].CapturedAtUtc = originalCapturedAt;
+
+        state.SaveObservation(initialObs, Array.Empty<CachedScreenshot>());
+
+        // Simulate refresh: "screenshot" (includeText: false) with empty Elements
+        var shotOnlyObs = new WindowObservation
+        {
+            ObservationId = state.NextObservationId(),
+            WindowId = 555,
+            Elements = new Dictionary<int, CachedElement>(),
+            ScreenshotIds = new List<string> { "ss_new_only" },
+            CapturedAtUtc = DateTime.UtcNow
+        };
+        state.SaveObservation(shotOnlyObs, Array.Empty<CachedScreenshot>(), preserveExistingElements: true);
+
+        var el = state.GetElement(555, 0, out string? err);
+        Assert.Null(err);
+        Assert.NotNull(el);
+        Assert.Equal("SubmitButton", el!.Name);
+        Assert.Equal(originalCapturedAt, el.CapturedAtUtc);
+    }
+
+    [Fact]
+    public void ParseRefreshModeRejectsTyposAndAcceptsValidModes()
+    {
+        Assert.Equal((false, false, false), ComputerUseService.ParseRefreshMode("none"));
+        Assert.Equal((true, false, true), ComputerUseService.ParseRefreshMode("screenshot"));
+        Assert.Equal((false, true, true), ComputerUseService.ParseRefreshMode("text"));
+        Assert.Equal((true, true, true), ComputerUseService.ParseRefreshMode("both"));
+        Assert.Throws<ArgumentException>(() => ComputerUseService.ParseRefreshMode("screensht"));
+    }
+
+    [Fact]
+    public async Task ExecuteSequenceRejectsScrollStepWithoutCoordinates()
+    {
+        using var svc = new ComputerUseService();
+        var steps = System.Text.Json.Nodes.JsonNode.Parse("""[{"type":"scroll","direction":"down"}]""")!.AsArray();
+        var ex = await Assert.ThrowsAsync<SequenceExecutionException>(() =>
+            svc.ExecuteSequenceAsync(windowId: null, steps: steps, refresh: "none"));
+        Assert.Contains("requires both 'x' and 'y'", ex.Message, StringComparison.OrdinalIgnoreCase);
+    }
 }

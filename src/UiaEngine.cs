@@ -9,6 +9,7 @@ namespace ComputerUseServer;
 public sealed class UiaEngine : IDisposable
 {
     public const int DefaultObservationTtlSeconds = 60;
+    internal const int DefaultMaxElements = 150;
 
     private readonly CUIAutomation8 _uia;
     private int _disposed;
@@ -233,10 +234,11 @@ public sealed class UiaEngine : IDisposable
 
     public (AccessibilityInfo Info, Dictionary<int, CachedElement> Elements) CaptureWindowAccessibility(
         WindowInfo window,
-        int maxElements = 300,
+        int maxElements = DefaultMaxElements,
         int maxDepth = 16,
         int timeoutMs = 2500,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool includeBounds = false)
     {
         ct.ThrowIfCancellationRequested();
         var elements = new Dictionary<int, CachedElement>();
@@ -254,6 +256,7 @@ public sealed class UiaEngine : IDisposable
         IUIAutomationCacheRequest? cacheReq = null;
         IUIAutomationTreeWalker? walker = null;
         IUIAutomationElement? root = null;
+        bool rootKept = false;
         IUIAutomationElement? docCandidate = null;
         bool docCandidateInElements = false;
         IntPtr targetHwnd = new(window.Id);
@@ -436,7 +439,7 @@ public sealed class UiaEngine : IDisposable
                     elements[idx] = cached;
                     retained = true;
 
-                    string line = FormatElementLine(cached, valueStr, isSelected, toggleState, expandState, headingLevel);
+                    string line = FormatElementLine(cached, valueStr, isSelected, toggleState, expandState, headingLevel, includeBounds);
                     if (indent > 0) treeSb.Append('\t', indent);
                     treeSb.AppendLine(line);
 
@@ -465,11 +468,11 @@ public sealed class UiaEngine : IDisposable
                 if (depth >= maxDepth)
                     return retained;
 
-                // Incremental bounded traversal via ControlViewWalker (stops strictly at childCap = 80).
+                // Incremental bounded traversal via ControlViewWalker (scales with maxElements).
                 IUIAutomationElement? child = null;
                 try { child = walker.GetFirstChildElementBuildCache(el, cacheReq); } catch { }
 
-                const int childCap = 80;
+                int childCap = Math.Clamp(maxElements, 80, 1000);
                 int seen = 0;
                 while (child != null)
                 {
@@ -520,7 +523,7 @@ public sealed class UiaEngine : IDisposable
                 return retained;
             }
 
-            bool rootKept = Walk(root, 0, 0);
+            rootKept = Walk(root, 0, 0);
             if (!rootKept)
             {
                 ReleaseComSafe(root);
@@ -588,6 +591,8 @@ public sealed class UiaEngine : IDisposable
         }
         finally
         {
+            if (root != null && !rootKept)
+                ReleaseComSafe(root);
             if (docCandidate != null && !docCandidateInElements)
                 ReleaseComSafe(docCandidate);
             ReleaseComSafe(walker);
@@ -1574,7 +1579,8 @@ public sealed class UiaEngine : IDisposable
         bool isSelected,
         int toggleState,
         int expandState,
-        int headingLevel = 80050)
+        int headingLevel = 80050,
+        bool includeBounds = false)
     {
         var sb = new StringBuilder();
         sb.Append('[').Append(el.Index).Append("] ").Append(el.ControlType);
@@ -1619,7 +1625,8 @@ public sealed class UiaEngine : IDisposable
         if (el.Actions.Count > 0)
             sb.Append(" {actions: ").Append(string.Join(", ", el.Actions)).Append('}');
 
-        sb.Append($" ({el.RelX},{el.RelY},{el.RelWidth}x{el.RelHeight})");
+        if (includeBounds)
+            sb.Append($" ({el.RelX},{el.RelY},{el.RelWidth}x{el.RelHeight})");
         return sb.ToString();
     }
 

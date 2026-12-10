@@ -232,6 +232,21 @@ function Swap-StagedBinaries {
     $movedPairs = New-Object System.Collections.Generic.List[object]
     $movedLocked = $false
 
+    $restoreMovedBinaries = {
+        for ($i = $movedPairs.Count - 1; $i -ge 0; $i--) {
+            $pair = $movedPairs[$i]
+            try {
+                $srcParent = Split-Path -Parent $pair.Src
+                if (-not (Test-Path -LiteralPath $srcParent)) {
+                    New-Item -ItemType Directory -Path $srcParent -Force | Out-Null
+                }
+                if (Test-Path -LiteralPath $pair.Dst) {
+                    Move-Item -LiteralPath $pair.Dst -Destination $pair.Src -Force -ErrorAction SilentlyContinue
+                }
+            } catch { }
+        }
+    }
+
     if (Test-Path -LiteralPath $binDir) {
         $existingFiles = @(Get-ChildItem -LiteralPath $binDir -Recurse -File -ErrorAction Stop)
         if ($existingFiles.Count -gt 0) {
@@ -254,18 +269,7 @@ function Swap-StagedBinaries {
             } catch {
                 $moveErr = $_.Exception.Message
                 # Roll back moved files so TargetDir\bin remains completely intact on non-movable lock
-                for ($i = $movedPairs.Count - 1; $i -ge 0; $i--) {
-                    $pair = $movedPairs[$i]
-                    try {
-                        $srcParent = Split-Path -Parent $pair.Src
-                        if (-not (Test-Path -LiteralPath $srcParent)) {
-                            New-Item -ItemType Directory -Path $srcParent -Force | Out-Null
-                        }
-                        if (Test-Path -LiteralPath $pair.Dst) {
-                            Move-Item -LiteralPath $pair.Dst -Destination $pair.Src -Force -ErrorAction SilentlyContinue
-                        }
-                    } catch { }
-                }
+                & $restoreMovedBinaries
                 Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
                 throw "Cannot replace locked file in '$binDir' ($moveErr). Close Antigravity (or re-run with -StopRunning), then re-run install.ps1."
             }
@@ -283,29 +287,56 @@ function Swap-StagedBinaries {
         New-Item -ItemType Directory -Path $binDir -Force | Out-Null
     }
 
-    # Copy staged build output into canonical binDir
+    # Copy staged build output into canonical binDir (roll back cleanly if any copy fails)
     $stagedPrefix = ([System.IO.Path]::GetFullPath($StagingBinDir)).TrimEnd('\', '/') + '\'
     $stagedFiles = @(Get-ChildItem -LiteralPath $StagingBinDir -Recurse -File -ErrorAction Stop)
-    foreach ($sf in $stagedFiles) {
-        $fullStaged = [System.IO.Path]::GetFullPath($sf.FullName)
-        $rel = $fullStaged.Substring($stagedPrefix.Length)
-        $targetFile = [System.IO.Path]::GetFullPath((Join-Path $binDir $rel))
-        $targetParent = Split-Path -Parent $targetFile
-        if (-not (Test-Path -LiteralPath $targetParent)) {
-            New-Item -ItemType Directory -Path $targetParent -Force | Out-Null
+    $copiedFiles = New-Object System.Collections.Generic.List[string]
+    try {
+        foreach ($sf in $stagedFiles) {
+            $fullStaged = [System.IO.Path]::GetFullPath($sf.FullName)
+            $rel = $fullStaged.Substring($stagedPrefix.Length)
+            $targetFile = [System.IO.Path]::GetFullPath((Join-Path $binDir $rel))
+            $targetParent = Split-Path -Parent $targetFile
+            if (-not (Test-Path -LiteralPath $targetParent)) {
+                New-Item -ItemType Directory -Path $targetParent -Force | Out-Null
+            }
+            Copy-Item -LiteralPath $fullStaged -Destination $targetFile -Force -ErrorAction Stop
+            $copiedFiles.Add($targetFile)
         }
-        Copy-Item -LiteralPath $fullStaged -Destination $targetFile -Force -ErrorAction Stop
+    } catch {
+        $copyErr = $_.Exception.Message
+        for ($i = $copiedFiles.Count - 1; $i -ge 0; $i--) {
+            try {
+                if (Test-Path -LiteralPath $copiedFiles[$i]) {
+                    Remove-Item -LiteralPath $copiedFiles[$i] -Force -ErrorAction SilentlyContinue
+                }
+            } catch { }
+        }
+        & $restoreMovedBinaries
+        if (Test-Path -LiteralPath $backupDir) {
+            $remainingBackup = @(Get-ChildItem -LiteralPath $backupDir -Recurse -File -ErrorAction SilentlyContinue)
+            if ($remainingBackup.Count -eq 0) {
+                Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+        $backupNote = if (Test-Path -LiteralPath $backupDir) { " Any un-restored backup files remain at '$backupDir'." } else { "" }
+        throw "Failed while copying staged binaries into '$binDir' ($copyErr). Attempted rollback of previous binaries.$backupNote"
     }
 
     # Clean up backup directory; if locked handles remain, keep it as .bin_old_* and report live swap
+    $retainedBackupDir = $null
     if (Test-Path -LiteralPath $backupDir) {
         Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
         if (Test-Path -LiteralPath $backupDir) {
             $movedLocked = $true
+            $retainedBackupDir = $backupDir
         }
     }
 
-    return $movedLocked
+    return [pscustomobject]@{
+        MovedLocked = $movedLocked
+        BackupDir   = $retainedBackupDir
+    }
 }
 
 # 1. Canonicalize paths relative to $PWD BEFORE any file operations or Set-Location
@@ -333,7 +364,8 @@ if ($runningProcs.Count -gt 0) {
         $hadRunningTarget = $true
     }
     if ($StopRunning -and $targetProcs.Count -gt 0) {
-        Write-Host "==> Stopping running server process(es) in TargetDir: $pidSummary" -ForegroundColor Yellow
+        $targetPidSummary = ($targetProcs | ForEach-Object { "$($_.Name) (PID $($_.Id))" }) -join ", "
+        Write-Host "==> Stopping running server process(es) in TargetDir: $targetPidSummary" -ForegroundColor Yellow
         foreach ($rp in $targetProcs) {
             try {
                 Stop-Process -Id $rp.Id -Force -ErrorAction Stop
@@ -394,17 +426,22 @@ try {
         throw "Build succeeded but expected output '$stagedExe' was not produced."
     }
 
-    # 4. Prepare TargetDir and opportunistically clean up old .bin_old_* backups
+    # 4. Prepare TargetDir and swap built binaries FIRST (rolls back cleanly if move or copy fails)
     New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
+    $swapResult = Swap-StagedBinaries -StagingBinDir $stagingBin -CanonicalTarget $TargetDir
+    $movedLocked = [bool]$swapResult.MovedLocked
+    $retainedBackupDir = $swapResult.BackupDir
+
+    # 5. Opportunistically clean up older .bin_old_* backups AFTER the new swap succeeded
     Get-ChildItem -LiteralPath $TargetDir -Directory -Filter ".bin_old_*" -ErrorAction SilentlyContinue | ForEach-Object {
-        Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        $dirFull = [System.IO.Path]::GetFullPath($_.FullName)
+        if ([string]::IsNullOrEmpty($retainedBackupDir) -or ($dirFull -ine $retainedBackupDir)) {
+            Remove-Item -LiteralPath $dirFull -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 
-    # 5. Swap built binaries FIRST (rolls back cleanly if a non-movable lock is encountered)
-    $movedLocked = Swap-StagedBinaries -StagingBinDir $stagingBin -CanonicalTarget $TargetDir
-
     # 6. Copy bundle directories & files cleanly without nesting (do not copy src/ at runtime)
-    foreach ($folder in @("assets", "docs", "repl", "rules", "scripts", "skills")) {
+    foreach ($folder in @("assets", "docs", "repl", "rules", "scripts")) {
         $srcPath = Join-Path $RepoRoot $folder
         $dstPath = Join-Path $TargetDir $folder
         if (Test-Path -LiteralPath $srcPath) {
@@ -412,6 +449,23 @@ try {
                 Remove-Item -LiteralPath $dstPath -Recurse -Force
             }
             Copy-Item -LiteralPath $srcPath -Destination $dstPath -Recurse -Force
+        }
+    }
+
+    # Sync only skills shipped by this repository so third-party/user skills in TargetDir\skills are preserved
+    $srcSkillsRoot = Join-Path $RepoRoot "skills"
+    $dstSkillsRoot = Join-Path $TargetDir "skills"
+    if (Test-Path -LiteralPath $srcSkillsRoot) {
+        New-Item -ItemType Directory -Path $dstSkillsRoot -Force | Out-Null
+        Get-ChildItem -LiteralPath $srcSkillsRoot -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+            $dstSkill = Join-Path $dstSkillsRoot $_.Name
+            if (Test-Path -LiteralPath $dstSkill) {
+                Remove-Item -LiteralPath $dstSkill -Recurse -Force
+            }
+            Copy-Item -LiteralPath $_.FullName -Destination $dstSkill -Recurse -Force
+        }
+        Get-ChildItem -LiteralPath $srcSkillsRoot -File -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $dstSkillsRoot $_.Name) -Force
         }
     }
 
@@ -434,7 +488,9 @@ try {
     $exeForward = $exePath -replace '\\', '/'
     $mcpPath = Join-Path $TargetDir "mcp_config.json"
 
+    $mcpConfigObj = [ordered]@{}
     $existingMcpServers = [ordered]@{}
+    $serverEntry = [ordered]@{}
     $preservedEnv = [ordered]@{}
     if (Test-Path -LiteralPath $mcpPath) {
         $bakPath = Join-Path $TargetDir "mcp_config.json.bak"
@@ -443,48 +499,62 @@ try {
         try {
             $existingRaw = Get-Content -LiteralPath $mcpPath -Raw -Encoding UTF8
             $existingJson = $existingRaw | ConvertFrom-Json
-            if ($existingJson -and $existingJson.PSObject.Properties["mcpServers"]) {
-                $existingMcpServers = ConvertTo-OrderedHashtable $existingJson.mcpServers
-                if ($existingMcpServers.Contains("computer-use-desktop")) {
-                    $oldEntry = ConvertTo-OrderedHashtable $existingMcpServers["computer-use-desktop"]
-                    if ($oldEntry.Contains("env") -and $null -ne $oldEntry["env"]) {
-                        $preservedEnv = ConvertTo-OrderedHashtable $oldEntry["env"]
+            if ($existingJson) {
+                $mcpConfigObj = ConvertTo-OrderedHashtable $existingJson
+                if ($mcpConfigObj.Contains("mcpServers") -and $null -ne $mcpConfigObj["mcpServers"]) {
+                    $existingMcpServers = ConvertTo-OrderedHashtable $mcpConfigObj["mcpServers"]
+                    if ($existingMcpServers.Contains("computer-use-desktop") -and $null -ne $existingMcpServers["computer-use-desktop"]) {
+                        $serverEntry = ConvertTo-OrderedHashtable $existingMcpServers["computer-use-desktop"]
+                        if ($serverEntry.Contains("env") -and $null -ne $serverEntry["env"]) {
+                            $preservedEnv = ConvertTo-OrderedHashtable $serverEntry["env"]
+                        }
                     }
                 }
             }
         } catch {
             Write-Warning "Existing mcp_config.json could not be parsed ($($_.Exception.Message)); backup kept at '$bakPath' and fresh config written."
+            $mcpConfigObj = [ordered]@{}
+            $existingMcpServers = [ordered]@{}
+            $serverEntry = [ordered]@{}
+            $preservedEnv = [ordered]@{}
         }
     }
 
     if (-not $IsProgramFilesDotNet) {
         $preservedEnv["DOTNET_ROOT"] = ($DotNetDir -replace '\\', '/')
+    } elseif ($preservedEnv.Contains("DOTNET_ROOT")) {
+        $preservedEnv.Remove("DOTNET_ROOT")
     }
 
-    $serverEntry = [ordered]@{
-        command = $exeForward
-        args    = @("--mcp")
-    }
+    $serverEntry["command"] = $exeForward
+    $serverEntry["args"] = @("--mcp")
     if ($preservedEnv.Count -gt 0) {
         $serverEntry["env"] = $preservedEnv
+    } elseif ($serverEntry.Contains("env")) {
+        $serverEntry.Remove("env")
     }
     $existingMcpServers["computer-use-desktop"] = $serverEntry
-
-    $mcpConfigObj = [ordered]@{
-        mcpServers = $existingMcpServers
-    }
+    $mcpConfigObj["mcpServers"] = $existingMcpServers
     $mcpConfigJson = $mcpConfigObj | ConvertTo-Json -Depth 10
     [System.IO.File]::WriteAllText($mcpPath, $mcpConfigJson + "`n", (New-Object System.Text.UTF8Encoding($false)))
 
     # 8. Run self-test and report explicit PASS/FAIL diagnostics
     Write-Host "==> Running self-test..." -ForegroundColor Cyan
     $prevEap = $ErrorActionPreference
+    $prevConsoleEnc = $null
     try {
         $ErrorActionPreference = "Continue"
+        try {
+            $prevConsoleEnc = [Console]::OutputEncoding
+            [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+        } catch { }
         $selfTestLines = & $exePath self-test
         $selfTestExit = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prevEap
+        if ($null -ne $prevConsoleEnc) {
+            try { [Console]::OutputEncoding = $prevConsoleEnc } catch { }
+        }
     }
 
     $selfTestText = ($selfTestLines -join "`n").Trim()
@@ -500,7 +570,7 @@ try {
     } catch { }
 
     if ($null -ne $parsedSelfTest) {
-        $wgcOk = [bool]$parsedSelfTest.wgcSupported
+        $wgcOk = [bool]$parsedSelfTest.wgcSupported -and [bool]$parsedSelfTest.wgcDeviceReady
         $uiaOk = [bool]$parsedSelfTest.uiaAvailable
         $ocrOk = [bool]$parsedSelfTest.ocrAvailable
         $nodeOk = [bool]$parsedSelfTest.nodeReplAvailable
@@ -525,7 +595,15 @@ try {
 
     if ($selfTestExit -ne 0) {
         Write-Host "==> Self-test FAILED (exit code $selfTestExit)." -ForegroundColor Red
-        throw "ComputerUseServer.exe self-test failed with exit code $selfTestExit"
+        Write-Warning "Updated binaries and mcp_config.json are already installed in '$TargetDir' (self-test runs after install)."
+        $bakConfigPath = Join-Path $TargetDir "mcp_config.json.bak"
+        if (Test-Path -LiteralPath $bakConfigPath) {
+            Write-Warning "Previous mcp_config.json backup is kept at: $bakConfigPath"
+        }
+        if (-not [string]::IsNullOrEmpty($retainedBackupDir) -and (Test-Path -LiteralPath $retainedBackupDir)) {
+            Write-Warning "Previous locked binaries backup is kept at: $retainedBackupDir"
+        }
+        throw "ComputerUseServer.exe self-test failed with exit code $selfTestExit (files in '$TargetDir' were already updated)."
     } else {
         Write-Host "==> Self-test PASSED (exit code 0)." -ForegroundColor Green
     }

@@ -78,7 +78,7 @@ public sealed class SessionState : IDisposable
     public string NextObservationId() => $"obs_{Interlocked.Increment(ref _seq)}";
     public string NextScreenshotId() => $"ss_{Interlocked.Increment(ref _seq)}";
 
-    public void SaveObservation(WindowObservation obs, IEnumerable<CachedScreenshot> screenshots)
+    public void SaveObservation(WindowObservation obs, IEnumerable<CachedScreenshot> screenshots, bool preserveExistingElements = false)
     {
         var comToRelease = new List<object>();
         var filesToDelete = new List<string>();
@@ -96,23 +96,38 @@ public sealed class SessionState : IDisposable
             }
             else
             {
-                if (_windowObservations.TryGetValue(obs.WindowId, out var oldEntry))
+                if (preserveExistingElements &&
+                    obs.Elements.Count == 0 &&
+                    _windowObservations.TryGetValue(obs.WindowId, out var existingEntry) &&
+                    existingEntry.Observation.Elements.Count > 0)
                 {
-                    _observationOrder.Remove(oldEntry.OrderNode);
-                    _windowObservations.Remove(obs.WindowId);
-                    MarkEvictedLocked(oldEntry, comToRelease);
+                    // Preserve existing UIA elements, their original CapturedAtUtc TTLs, and any active ElementLeases.
+                    existingEntry.Observation.ScreenshotIds = new List<string>(obs.ScreenshotIds);
+                    existingEntry.Observation.WindowOriginX = obs.WindowOriginX;
+                    existingEntry.Observation.WindowOriginY = obs.WindowOriginY;
+                    existingEntry.Observation.CapturedAtUtc = obs.CapturedAtUtc;
+                    TouchObservationLocked(existingEntry);
                 }
-
-                var node = _observationOrder.AddLast(obs.WindowId);
-                _windowObservations[obs.WindowId] = new ObservationEntry(obs, node);
-
-                while (_observationOrder.Count > MaxCachedObservations && _observationOrder.First != null)
+                else
                 {
-                    long oldestWinId = _observationOrder.First.Value;
-                    _observationOrder.RemoveFirst();
-                    if (_windowObservations.Remove(oldestWinId, out var evicted))
+                    if (_windowObservations.TryGetValue(obs.WindowId, out var oldEntry))
                     {
-                        MarkEvictedLocked(evicted, comToRelease);
+                        _observationOrder.Remove(oldEntry.OrderNode);
+                        _windowObservations.Remove(obs.WindowId);
+                        MarkEvictedLocked(oldEntry, comToRelease);
+                    }
+
+                    var node = _observationOrder.AddLast(obs.WindowId);
+                    _windowObservations[obs.WindowId] = new ObservationEntry(obs, node);
+
+                    while (_observationOrder.Count > MaxCachedObservations && _observationOrder.First != null)
+                    {
+                        long oldestWinId = _observationOrder.First.Value;
+                        _observationOrder.RemoveFirst();
+                        if (_windowObservations.Remove(oldestWinId, out var evicted))
+                        {
+                            MarkEvictedLocked(evicted, comToRelease);
+                        }
                     }
                 }
 

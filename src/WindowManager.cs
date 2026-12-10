@@ -72,11 +72,19 @@ public sealed class WindowManager
 
     private static readonly HashSet<string> BlockedInterpreterExes = new(StringComparer.OrdinalIgnoreCase)
     {
-        "cmd.exe", "powershell.exe", "pwsh.exe",
+        "cmd.exe", "powershell.exe", "pwsh.exe", "powershell_ise.exe",
         "wscript.exe", "cscript.exe", "mshta.exe",
         "rundll32.exe", "regsvr32.exe", "certutil.exe", "bitsadmin.exe",
         "msiexec.exe", "reg.exe", "regedit.exe", "schtasks.exe",
-        "wmic.exe", "conhost.exe", "wsl.exe", "bash.exe",
+        "wmic.exe", "conhost.exe", "openconsole.exe", "wt.exe", "windowsterminal.exe",
+        "explorer.exe", "wsl.exe", "bash.exe", "sh.exe", "mintty.exe", "git-bash.exe",
+        "ubuntu.exe", "debian.exe", "kali.exe", "opensuse-leap.exe",
+        "python.exe", "pythonw.exe", "py.exe", "node.exe", "dotnet.exe",
+        "ssh.exe", "scp.exe", "sftp.exe", "curl.exe", "tar.exe",
+        "sc.exe", "net.exe", "net1.exe", "netsh.exe", "taskkill.exe",
+        "icacls.exe", "takeown.exe", "winget.exe", "git.exe",
+        "hh.exe", "ftp.exe", "telnet.exe", "cmdl32.exe", "mavinject.exe",
+        "syncappvpublishingserver.exe",
         "forfiles.exe", "pcalua.exe", "odbcconf.exe", "msdt.exe",
         "cmstp.exe", "installutil.exe", "msbuild.exe"
     };
@@ -423,6 +431,15 @@ public sealed class WindowManager
         return IsPopupWindowStyle(className, style, exStyle, title);
     }
 
+    public bool IsTransientPopupWindow(long windowId)
+    {
+        if (windowId == 0) return false;
+        IntPtr hwnd = new(windowId);
+        if (!IsWindow(hwnd)) return false;
+        string cls = GetWindowClassName(hwnd);
+        return IsTransientPopupWindow(hwnd, cls);
+    }
+
     public WindowInfo? BuildWindowInfo(IntPtr hwnd, IntPtr fgHwnd)
     {
         if (!IsWindow(hwnd)) return null;
@@ -544,7 +561,14 @@ public sealed class WindowManager
             // BEFORE applying pidFilter so UWP PID filtering works accurately.
             var info = BuildWindowInfo(hwnd, fg);
             if (info == null) return true;
-            if (info.App.EndsWith("TextInputHost.exe", StringComparison.OrdinalIgnoreCase)) return true;
+            var (exePathForFilter, _, _) = GetProcessMetadata(info.Pid);
+            string exeNameForFilter = string.IsNullOrEmpty(exePathForFilter) ? "" : Path.GetFileName(exePathForFilter);
+            if (info.App.EndsWith("TextInputHost.exe", StringComparison.OrdinalIgnoreCase) ||
+                info.App.Contains("WindowsInternal.ComposableShell.Experiences.TextInput", StringComparison.OrdinalIgnoreCase) ||
+                exeNameForFilter.Equals("TextInputHost.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
 
             if (isSysOverlayCandidate)
                 info.IsSystemOverlay = true;
@@ -1032,6 +1056,24 @@ public sealed class WindowManager
         return false;
     }
 
+    internal static bool TryReadNvdaIniShared(string iniPath, out string content)
+    {
+        content = "";
+        if (string.IsNullOrWhiteSpace(iniPath) || !File.Exists(iniPath))
+            return false;
+        try
+        {
+            using var fs = new FileStream(iniPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            content = sr.ReadToEnd();
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private ScreenCurtainInfo? DetectNvdaScreenCurtain()
     {
         Process[] nvdaProcs;
@@ -1048,6 +1090,18 @@ public sealed class WindowManager
             return null;
 
         var candidateInis = new List<string>();
+        string? customConfigDir = Environment.GetEnvironmentVariable("NVDA_CONFIG_PATH");
+        if (!string.IsNullOrWhiteSpace(customConfigDir))
+        {
+            try
+            {
+                string customIni = Path.Combine(customConfigDir.Trim().Trim('"'), "nvda.ini");
+                if (File.Exists(customIni))
+                    candidateInis.Add(customIni);
+            }
+            catch { }
+        }
+
         try
         {
             foreach (var p in nvdaProcs)
@@ -1061,7 +1115,7 @@ public sealed class WindowManager
                         if (!string.IsNullOrEmpty(dir))
                         {
                             string portableIni = Path.Combine(dir, "userConfig", "nvda.ini");
-                            if (File.Exists(portableIni))
+                            if (File.Exists(portableIni) && !candidateInis.Contains(portableIni, StringComparer.OrdinalIgnoreCase))
                                 candidateInis.Add(portableIni);
                         }
                     }
@@ -1086,25 +1140,21 @@ public sealed class WindowManager
 
         foreach (string iniPath in candidateInis)
         {
-            try
+            if (TryReadNvdaIniShared(iniPath, out string content) &&
+                ParseNvdaScreenCurtainEnabled(content))
             {
-                string content = File.ReadAllText(iniPath);
-                if (ParseNvdaScreenCurtainEnabled(content))
+                return new ScreenCurtainInfo
                 {
-                    return new ScreenCurtainInfo
-                    {
-                        Active = true,
-                        Provider = "NVDA",
-                        Process = "nvda.exe",
-                        WindowId = 0,
-                        ClassName = "MagnificationAPI",
-                        BlocksMouseClicks = false,
-                        ToggleShortcut = "NVDA+Ctrl+Esc",
-                        StatusShortcut = null
-                    };
-                }
+                    Active = true,
+                    Provider = "NVDA",
+                    Process = "nvda.exe",
+                    WindowId = 0,
+                    ClassName = "MagnificationAPI",
+                    BlocksMouseClicks = false,
+                    ToggleShortcut = "NVDA+Ctrl+Esc",
+                    StatusShortcut = null
+                };
             }
-            catch { }
         }
 
         return null;
@@ -1161,10 +1211,6 @@ public sealed class WindowManager
             EnumWindows((hwnd, _) =>
             {
                 if (!IsWindowVisible(hwnd) || IsIconic(hwnd) || IsWindowCloaked(hwnd))
-                    return true;
-
-                long wStyle = GetWindowLongPtr(hwnd, GWL_STYLE).ToInt64();
-                if ((wStyle & WS_DISABLED) != 0)
                     return true;
 
                 string cls = GetWindowClassName(hwnd);
@@ -1409,26 +1455,50 @@ public sealed class WindowManager
         return false;
     }
 
-    private static bool IsBlockedAppsFolderEntry(string appId, string? displayName)
+    internal static bool IsBlockedAppsFolderEntry(string appId, string? displayName)
     {
-        if (IsBlockedInterpreterExe(appId))
+        if (string.IsNullOrWhiteSpace(appId))
+            return false;
+
+        string trimmedId = appId.Trim();
+        if (IsBlockedInterpreterExe(trimmedId))
             return true;
 
-        string ext = Path.GetExtension(appId.Trim().TrimEnd('.', ' '));
+        int bangIdx = trimmedId.IndexOf('!');
+        if (bangIdx >= 0)
+        {
+            string beforeBang = trimmedId[..bangIdx];
+            string afterBang = trimmedId[(bangIdx + 1)..];
+            if (IsBlockedInterpreterExe(beforeBang) || IsBlockedInterpreterExe(afterBang))
+                return true;
+        }
+
+        string ext = Path.GetExtension(trimmedId.TrimEnd('.', ' '));
         if (!string.IsNullOrEmpty(ext) && BlockedScriptExtensions.Contains(ext) &&
             !ext.Equals(".lnk", StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
 
-        // Catch Start Menu shortcuts pointing directly to PowerShell / Command Prompt / WSH
-        string lowerId = appId.ToLowerInvariant();
+        // Catch Start Menu shortcuts and UWP AUMIDs pointing to terminals, shells, explorers, or script interpreters.
+        string lowerId = trimmedId.ToLowerInvariant();
         if (lowerId.Contains("powershell", StringComparison.Ordinal) ||
             lowerId.Contains(@"\cmd.exe", StringComparison.Ordinal) ||
             lowerId.Contains("command prompt", StringComparison.Ordinal) ||
+            lowerId.Contains("windowsterminal", StringComparison.Ordinal) ||
             lowerId.Contains("wscript.exe", StringComparison.Ordinal) ||
             lowerId.Contains("cscript.exe", StringComparison.Ordinal) ||
-            lowerId.Contains("mshta.exe", StringComparison.Ordinal))
+            lowerId.Contains("mshta.exe", StringComparison.Ordinal) ||
+            lowerId.Contains("explorer.exe", StringComparison.Ordinal) ||
+            lowerId.Contains("microsoft.windows.explorer", StringComparison.Ordinal) ||
+            lowerId.Contains("git-bash", StringComparison.Ordinal) ||
+            lowerId.Contains("git bash", StringComparison.Ordinal) ||
+            lowerId.Contains("canonicalgrouplimited.ubuntu", StringComparison.Ordinal) ||
+            lowerId.Contains("thedubproject.debian", StringComparison.Ordinal) ||
+            lowerId.Contains("kalilinux", StringComparison.Ordinal) ||
+            lowerId.Contains("pythonsoftwarefoundation.python", StringComparison.Ordinal) ||
+            lowerId.Contains(@"\python.exe", StringComparison.Ordinal) ||
+            lowerId.Contains(@"\node.exe", StringComparison.Ordinal))
         {
             return true;
         }
@@ -1436,8 +1506,17 @@ public sealed class WindowManager
         if (!string.IsNullOrWhiteSpace(displayName))
         {
             string lowerDisp = displayName.Trim().ToLowerInvariant();
-            if (lowerDisp is "command prompt" or "명령 프롬프트" ||
-                lowerDisp.Contains("powershell", StringComparison.Ordinal))
+            if (lowerDisp is "command prompt" or "명령 프롬프트" or "terminal" or "windows terminal" or "터미널"
+                    or "file explorer" or "windows explorer" or "파일 탐색기" or "git bash" or "wsl"
+                    or "ubuntu" or "debian" or "kali linux" or "node.js" ||
+                lowerDisp.Contains("powershell", StringComparison.Ordinal) ||
+                lowerDisp.Contains("windows terminal", StringComparison.Ordinal) ||
+                lowerDisp.Contains("command prompt", StringComparison.Ordinal) ||
+                lowerDisp.Contains("명령 프롬프트", StringComparison.Ordinal) ||
+                lowerDisp.Contains("git bash", StringComparison.Ordinal) ||
+                lowerDisp.StartsWith("python ", StringComparison.Ordinal) ||
+                lowerDisp.StartsWith("ubuntu", StringComparison.Ordinal) ||
+                lowerDisp.StartsWith("wsl", StringComparison.Ordinal))
             {
                 return true;
             }
@@ -1523,19 +1602,17 @@ public sealed class WindowManager
         if (arguments.IndexOfAny(new[] { '\0', '\r', '\n' }) >= 0)
             throw new ArgumentException("arguments must not contain NUL or newline characters.");
 
+        // Standard Windows MSVCRT CommandLineToArgvW rules for backslashes and quotes.
         var current = new StringBuilder();
         bool inQuotes = false;
         bool hasToken = false;
+        int i = 0;
 
-        for (int i = 0; i < arguments.Length; i++)
+        while (i < arguments.Length)
         {
             char c = arguments[i];
-            if (c == '"')
-            {
-                inQuotes = !inQuotes;
-                hasToken = true;
-            }
-            else if (char.IsWhiteSpace(c) && !inQuotes)
+
+            if (char.IsWhiteSpace(c) && !inQuotes)
             {
                 if (hasToken)
                 {
@@ -1543,18 +1620,60 @@ public sealed class WindowManager
                     current.Clear();
                     hasToken = false;
                 }
-            }
-            else if (c == '\\' && i + 1 < arguments.Length && arguments[i + 1] == '"')
-            {
-                current.Append('"');
                 i++;
-                hasToken = true;
+                continue;
             }
-            else
+
+            if (c == '\\')
             {
-                current.Append(c);
-                hasToken = true;
+                int slashCount = 0;
+                while (i < arguments.Length && arguments[i] == '\\')
+                {
+                    slashCount++;
+                    i++;
+                }
+
+                if (i < arguments.Length && arguments[i] == '"')
+                {
+                    current.Append('\\', slashCount / 2);
+                    if ((slashCount % 2) == 1)
+                    {
+                        current.Append('"');
+                    }
+                    else
+                    {
+                        inQuotes = !inQuotes;
+                    }
+                    hasToken = true;
+                    i++;
+                }
+                else
+                {
+                    current.Append('\\', slashCount);
+                    hasToken = true;
+                }
+                continue;
             }
+
+            if (c == '"')
+            {
+                if (inQuotes && i + 1 < arguments.Length && arguments[i + 1] == '"')
+                {
+                    current.Append('"');
+                    i += 2;
+                }
+                else
+                {
+                    inQuotes = !inQuotes;
+                    i++;
+                }
+                hasToken = true;
+                continue;
+            }
+
+            current.Append(c);
+            hasToken = true;
+            i++;
         }
 
         if (hasToken)
@@ -1695,6 +1814,9 @@ public sealed class WindowManager
             if (IsBlockedAppsFolderEntry(matched.AppId, matched.DisplayName))
                 throw new InvalidOperationException($"Launching shell/script interpreter '{matched.DisplayName}' ({matched.AppId}) is blocked by security policy.");
 
+            if (!string.IsNullOrWhiteSpace(arguments))
+                throw new ArgumentException("Passing 'arguments' is not supported for AppsFolder/Start Menu app IDs. Omit 'arguments' or launch a local .exe directly.");
+
             method = "apps_folder";
             expectedAppId = matched.AppId;
             expectedDisplayName = matched.DisplayName;
@@ -1762,25 +1884,8 @@ public sealed class WindowManager
             if (IsBlockedAppsFolderEntry(trimmed, null))
                 throw new InvalidOperationException($"Launching blocked app ID '{trimmed}' is not allowed.");
 
-            method = "apps_folder";
-            expectedAppId = trimmed;
-            string explorerPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
-            var psi = new ProcessStartInfo
-            {
-                FileName = explorerPath,
-                UseShellExecute = false
-            };
-            psi.ArgumentList.Add($"shell:AppsFolder\\{trimmed}");
-
-            try
-            {
-                using var proc = Process.Start(psi);
-                startedCleanly = proc != null;
-            }
-            catch
-            {
-                startedCleanly = false;
-            }
+            throw new InvalidOperationException(
+                $"App ID '{trimmed}' is not registered in Start Menu / AppsFolder. Call computer_list_apps to list allowed installed apps.");
         }
         else
         {

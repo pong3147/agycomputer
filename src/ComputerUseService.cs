@@ -291,7 +291,7 @@ public sealed class ComputerUseService : IDisposable
             return false;
 
         long priorId = priorFgHwnd.ToInt64();
-        if (actedWindowId.HasValue && priorId == actedWindowId.Value && Windows.IsForegroundWindow(priorId))
+        if (Windows.IsForegroundWindow(priorId))
             return true;
 
         try
@@ -311,14 +311,15 @@ public sealed class ComputerUseService : IDisposable
         bool includeText = true,
         bool includeOcr = false,
         bool annotate = false,
-        int maxElements = 300,
-        int maxWidth = 1440,
+        int maxElements = UiaEngine.DefaultMaxElements,
+        int maxWidth = ScreenCapture.DefaultWindowMaxWidth,
         bool includePopups = true,
         bool preferWgc = true,
         string? format = null,
         int quality = 85,
         CancellationToken ct = default,
-        string? ocrLanguage = null)
+        string? ocrLanguage = null,
+        bool includeBounds = false)
     {
         ct.ThrowIfCancellationRequested();
         State.PruneClosedWindows();
@@ -369,12 +370,14 @@ public sealed class ComputerUseService : IDisposable
         try
         {
             AccessibilityInfo? a11yInfo = null;
-            if (includeText || annotate)
+            bool uiaCaptured = includeText || annotate;
+            if (uiaCaptured)
             {
                 var (info, elemMap) = await Task.Run(
-                    () => Uia.CaptureWindowAccessibility(win, Math.Clamp(maxElements, 20, 1000), ct: ct),
+                    () => Uia.CaptureWindowAccessibility(win, Math.Clamp(maxElements, 20, 1000), ct: ct, includeBounds: includeBounds),
                     ct).ConfigureAwait(false);
                 obs.Elements = elemMap;
+                obs.ElementsCapturedAtUtc = obs.CapturedAtUtc;
                 if (includeText)
                     a11yInfo = info;
             }
@@ -450,7 +453,7 @@ public sealed class ComputerUseService : IDisposable
                 }
             }
 
-            State.SaveObservation(obs, cachedShots);
+            State.SaveObservation(obs, cachedShots, preserveExistingElements: !uiaCaptured);
             obsSaved = true;
 
             List<OcrLineInfo>? ocrLines = null;
@@ -651,32 +654,7 @@ public sealed class ComputerUseService : IDisposable
                     var ss = State.GetScreenshot(screenshotId)
                         ?? throw new InvalidOperationException($"screenshot_id '{screenshotId}' was not found or has expired. Re-observe with computer_get_window_state.");
 
-                    if (effectiveWinId.HasValue && effectiveWinId.Value != 0 && ss.WindowId != 0 && ss.WindowId != effectiveWinId.Value)
-                    {
-                        if (!IsOwnedOrTransientPopupOf(ss.WindowId, effectiveWinId.Value))
-                        {
-                            throw new InvalidOperationException(
-                                $"screenshot_id '{screenshotId}' belongs to window {ss.WindowId}, not window {effectiveWinId.Value}.");
-                        }
-                        directOwnedPopupClick = true;
-                        clickValidationWinId = ss.WindowId;
-                    }
-                    else if (ss.WindowId != 0)
-                    {
-                        if (!effectiveWinId.HasValue || effectiveWinId.Value == 0)
-                            effectiveWinId = ss.WindowId;
-                        clickValidationWinId = ss.WindowId;
-
-                        // If the screenshot itself is an owned transient popup that is already visible, avoid activating its owner.
-                        try
-                        {
-                            var ssWin = Windows.GetWindow(ss.WindowId);
-                            if (ssWin.OwnerWindowId.HasValue && ssWin.OwnerWindowId.Value != 0)
-                                directOwnedPopupClick = true;
-                        }
-                        catch { }
-                    }
-
+                    ResolveScreenshotTargetWindow(ss, ref effectiveWinId, out clickValidationWinId, out directOwnedPopupClick);
                     ValidateCachedScreenshotNotStale(ss);
                     (screenX, screenY) = ss.ToScreenPoint(x.Value, y.Value);
                     targetMode = directOwnedPopupClick ? "owned_popup_screenshot_coord" : "screenshot_coord";
@@ -726,6 +704,7 @@ public sealed class ComputerUseService : IDisposable
                     var occ = Windows.InspectPointOcclusion(0, screenX, screenY);
                     if (occ.IsScreenCurtain)
                         throw new InvalidOperationException(BuildScreenCurtainBlockedMessage(occ, "click", hasElementIndex: false));
+                    EnsureUntargetedPointNotHigherPrivilege(occ, "click");
                 }
 
                 Input.Click(screenX, screenY, button, clickCount, modifiers, ct);
@@ -1184,23 +1163,7 @@ public sealed class ComputerUseService : IDisposable
             var ss = State.GetScreenshot(screenshotId)
                 ?? throw new InvalidOperationException($"screenshot_id '{screenshotId}' not found or expired.");
 
-            if (effectiveWinId.HasValue && effectiveWinId.Value != 0 && ss.WindowId != 0 && ss.WindowId != effectiveWinId.Value)
-            {
-                if (!IsOwnedOrTransientPopupOf(ss.WindowId, effectiveWinId.Value))
-                {
-                    throw new InvalidOperationException(
-                        $"screenshot_id '{screenshotId}' belongs to window {ss.WindowId}, not window {effectiveWinId.Value}.");
-                }
-                directOwnedPopup = true;
-                occlusionWinId = ss.WindowId;
-            }
-            else if (ss.WindowId != 0)
-            {
-                if (!effectiveWinId.HasValue || effectiveWinId.Value == 0)
-                    effectiveWinId = ss.WindowId;
-                occlusionWinId = ss.WindowId;
-            }
-
+            ResolveScreenshotTargetWindow(ss, ref effectiveWinId, out occlusionWinId, out directOwnedPopup);
             ValidateCachedScreenshotNotStale(ss);
             (screenX, screenY) = ss.ToScreenPoint(x, y);
         }
@@ -1245,6 +1208,7 @@ public sealed class ComputerUseService : IDisposable
             var occ = Windows.InspectPointOcclusion(0, screenX, screenY);
             if (occ.IsScreenCurtain)
                 throw new InvalidOperationException(BuildScreenCurtainBlockedMessage(occ, "scroll", hasElementIndex: false));
+            EnsureUntargetedPointNotHigherPrivilege(occ, "scroll");
         }
 
         Input.Scroll(screenX, screenY, scrollX, scrollY, ct);
@@ -1293,23 +1257,7 @@ public sealed class ComputerUseService : IDisposable
             var ss = State.GetScreenshot(screenshotId)
                 ?? throw new InvalidOperationException($"screenshot_id '{screenshotId}' not found or expired.");
 
-            if (effectiveWinId.HasValue && effectiveWinId.Value != 0 && ss.WindowId != 0 && ss.WindowId != effectiveWinId.Value)
-            {
-                if (!IsOwnedOrTransientPopupOf(ss.WindowId, effectiveWinId.Value))
-                {
-                    throw new InvalidOperationException(
-                        $"screenshot_id '{screenshotId}' belongs to window {ss.WindowId}, not window {effectiveWinId.Value}.");
-                }
-                directOwnedPopup = true;
-                occlusionWinId = ss.WindowId;
-            }
-            else if (ss.WindowId != 0)
-            {
-                if (!effectiveWinId.HasValue || effectiveWinId.Value == 0)
-                    effectiveWinId = ss.WindowId;
-                occlusionWinId = ss.WindowId;
-            }
-
+            ResolveScreenshotTargetWindow(ss, ref effectiveWinId, out occlusionWinId, out directOwnedPopup);
             ValidateCachedScreenshotNotStale(ss);
             (sx1, sy1) = ss.ToScreenPoint(fromX, fromY);
             (sx2, sy2) = ss.ToScreenPoint(toX, toY);
@@ -1362,9 +1310,11 @@ public sealed class ComputerUseService : IDisposable
             var occStart = Windows.InspectPointOcclusion(0, sx1, sy1);
             if (occStart.IsScreenCurtain)
                 throw new InvalidOperationException(BuildScreenCurtainBlockedMessage(occStart, "drag", hasElementIndex: false));
+            EnsureUntargetedPointNotHigherPrivilege(occStart, "drag");
             var occEnd = Windows.InspectPointOcclusion(0, sx2, sy2);
             if (occEnd.IsScreenCurtain)
                 throw new InvalidOperationException(BuildScreenCurtainBlockedMessage(occEnd, "drag", hasElementIndex: false));
+            EnsureUntargetedPointNotHigherPrivilege(occEnd, "drag");
         }
 
         Input.Drag(sx1, sy1, sx2, sy2, button, durationMs, ct);
@@ -1483,15 +1433,7 @@ public sealed class ComputerUseService : IDisposable
             throw new ArgumentException($"steps array length ({steps.Count}) exceeds maximum allowed ({MaxSequenceSteps}).");
 
         IntPtr priorFg = GetForegroundWindow();
-        if (windowId.HasValue && windowId.Value != 0)
-        {
-            ActivateAndVerifyForeground(windowId.Value, "sequence");
-            await Task.Delay(50, ct).ConfigureAwait(false);
-        }
-        else
-        {
-            EnsureForegroundNotHigherPrivilegeIfUntargeted("sequence");
-        }
+        bool initialActivated = false;
 
         var seqSw = Stopwatch.StartNew();
         int executed = 0;
@@ -1516,12 +1458,23 @@ public sealed class ComputerUseService : IDisposable
                     throw new ArgumentException($"Sequence step at index {stepIndex} is missing required string 'type'.");
 
                 bool isWaitStep = type is "wait" or "sleep";
-                if (!isWaitStep)
+                bool isPureUiaClick = type == "click" &&
+                                      TryGetStepInt(step, "element_index").HasValue &&
+                                      !TryGetStepDouble(step, "x").HasValue &&
+                                      !TryGetStepDouble(step, "y").HasValue;
+                if (!isWaitStep && !isPureUiaClick)
                 {
                     if (windowId.HasValue && windowId.Value != 0)
                     {
-                        if (!Windows.IsForegroundWindow(windowId.Value))
+                        if (!initialActivated || !Windows.IsForegroundWindow(windowId.Value))
+                        {
                             ActivateAndVerifyForeground(windowId.Value, $"sequence step {stepIndex} ({type})");
+                            if (!initialActivated)
+                            {
+                                initialActivated = true;
+                                await Task.Delay(50, ct).ConfigureAwait(false);
+                            }
+                        }
                     }
                     else
                     {
@@ -1538,7 +1491,7 @@ public sealed class ComputerUseService : IDisposable
                             ?? throw new ArgumentException("press_key step requires 'key'.");
                         // Compute per-step scancode BEFORE default hold_ms!
                         bool sc = TryGetStepBool(step, "scancode") ?? defaultScanCode;
-                        int hold = TryGetStepInt(step, "hold_ms") ?? (sc ? 65 : 20);
+                        int rawHold = TryGetStepInt(step, "hold_ms") ?? (sc ? 65 : 20);
                         int reps = Math.Clamp(TryGetStepInt(step, "repeat") ?? 1, 1, 30);
                         int gap = Math.Clamp(TryGetStepInt(step, "interval_ms") ?? 50, 10, 2000);
                         bool allowSr = TryGetStepBool(step, "allow_screen_reader_keys") ?? false;
@@ -1546,8 +1499,22 @@ public sealed class ComputerUseService : IDisposable
                         for (int i = 0; i < reps; i++)
                         {
                             ct.ThrowIfCancellationRequested();
-                            if (seqSw.ElapsedMilliseconds >= MaxSequenceTotalDurationMs)
+                            if (i > 0)
+                            {
+                                if (windowId.HasValue && windowId.Value != 0)
+                                {
+                                    if (!Windows.IsForegroundWindow(windowId.Value))
+                                        ActivateAndVerifyForeground(windowId.Value, $"sequence step {stepIndex} (press_key repeat {i + 1})");
+                                }
+                                else
+                                {
+                                    EnsureForegroundNotHigherPrivilegeIfUntargeted($"sequence step {stepIndex} (press_key repeat {i + 1})");
+                                }
+                            }
+                            long remHold = MaxSequenceTotalDurationMs - seqSw.ElapsedMilliseconds;
+                            if (remHold < 10)
                                 throw new TimeoutException($"Sequence exceeded maximum total duration of {MaxSequenceTotalDurationMs}ms.");
+                            int hold = Math.Clamp(rawHold, 10, (int)Math.Min(15000, remHold));
                             Input.PressKey(key, holdMs: hold, useScanCode: sc, allowScreenReaderKeys: allowSr, ct: ct);
                             if (i + 1 < reps)
                             {
@@ -1606,8 +1573,12 @@ public sealed class ComputerUseService : IDisposable
 
                     case "scroll":
                     {
-                        double x = TryGetStepDouble(step, "x") ?? 0;
-                        double y = TryGetStepDouble(step, "y") ?? 0;
+                        double? xOpt = TryGetStepDouble(step, "x");
+                        double? yOpt = TryGetStepDouble(step, "y");
+                        if (!xOpt.HasValue || !yOpt.HasValue)
+                            throw new ArgumentException("scroll step requires both 'x' and 'y' coordinates.");
+                        double x = xOpt.Value;
+                        double y = yOpt.Value;
                         string? ssId = TryGetStepString(step, "screenshot_id");
                         int sx = TryGetStepInt(step, "scroll_x") ?? 0;
                         int sy = TryGetStepInt(step, "scroll_y") ?? 0;
@@ -1626,6 +1597,8 @@ public sealed class ComputerUseService : IDisposable
                                     throw new ArgumentException($"Unknown scroll direction '{dir}'. Supported: up, down, left, right.");
                             }
                         }
+                        if (sx == 0 && sy == 0)
+                            throw new ArgumentException("scroll step requires 'direction' or non-zero 'scroll_x'/'scroll_y'.");
                         await ScrollAsync(windowId, x, y, sx, sy, ssId, "none", 0, ct).ConfigureAwait(false);
                         break;
                     }
@@ -1812,19 +1785,97 @@ public sealed class ComputerUseService : IDisposable
         throw new InvalidOperationException(BuildOccludedPointMessage(occ, screenX, screenY));
     }
 
+    private void ResolveScreenshotTargetWindow(
+        CachedScreenshot ss,
+        ref long? effectiveWinId,
+        out long validationWinId,
+        out bool directTransientPopup)
+    {
+        validationWinId = 0;
+        directTransientPopup = false;
+
+        if (ss.WindowId == 0)
+            return;
+
+        if (effectiveWinId.HasValue && effectiveWinId.Value != 0 && ss.WindowId != effectiveWinId.Value)
+        {
+            if (!IsOwnedOrTransientPopupOf(ss.WindowId, effectiveWinId.Value))
+            {
+                throw new InvalidOperationException(
+                    $"screenshot_id '{ss.Id}' belongs to window {ss.WindowId}, not window {effectiveWinId.Value}.");
+            }
+        }
+
+        validationWinId = ss.WindowId;
+        if (Windows.IsTransientPopupWindow(ss.WindowId))
+        {
+            // Transient menus/dropdowns/tooltips would dismiss if we activated their owner.
+            directTransientPopup = true;
+            if (!effectiveWinId.HasValue || effectiveWinId.Value == 0)
+                effectiveWinId = ss.WindowId;
+        }
+        else
+        {
+            // Regular windows and standard owned dialogs (e.g., Save As / #32770 modals) should be activated normally.
+            effectiveWinId = ss.WindowId;
+        }
+    }
+
+    private void EnsureUntargetedPointNotHigherPrivilege(WindowManager.PointOcclusionInfo occ, string operation)
+    {
+        if (occ.ActualWindowId == 0)
+            return;
+        WindowInfo actualWin;
+        try
+        {
+            actualWin = Windows.GetWindow(occ.ActualWindowId);
+        }
+        catch
+        {
+            return;
+        }
+        EnsureTargetNotHigherPrivilege(actualWin, operation);
+    }
+
+    internal static (bool IncludeScreenshot, bool IncludeText, bool ShouldRefresh) ParseRefreshMode(string? refresh)
+    {
+        string mode = (refresh ?? "none").Trim().ToLowerInvariant();
+        return mode switch
+        {
+            "" or "none" or "false" => (false, false, false),
+            "screenshot" => (true, false, true),
+            "text" => (false, true, true),
+            "both" or "true" => (true, true, true),
+            _ => throw new ArgumentException($"Invalid refresh mode '{refresh}'. Supported: none, screenshot, text, both.")
+        };
+    }
+
     private async Task<WindowStateResult?> MaybeRefreshAsync(
         long? windowId,
         string refresh,
         int settleMs,
         CancellationToken ct = default)
     {
-        string mode = (refresh ?? "none").Trim().ToLowerInvariant();
-        if (mode is "" or "none" or "false") return null;
+        var (incShot, incText, shouldRefresh) = ParseRefreshMode(refresh);
+        if (!shouldRefresh) return null;
 
         await Task.Delay(Math.Clamp(settleMs, 30, 3000), ct).ConfigureAwait(false);
-        bool incShot = mode is "screenshot" or "both" or "true";
-        bool incText = mode is "text" or "both" or "true";
-        return await GetWindowStateAsync(windowId, includeScreenshot: incShot, includeText: incText, ct: ct).ConfigureAwait(false);
+        if (windowId.HasValue && windowId.Value != 0 && !IsWindow(new IntPtr(windowId.Value)))
+            return null;
+
+        try
+        {
+            return await GetWindowStateAsync(windowId, includeScreenshot: incShot, includeText: incText, ct: ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch when (windowId.HasValue && windowId.Value != 0 && !IsWindow(new IntPtr(windowId.Value)))
+        {
+            // Action legitimately closed the target window or modal dialog; do not turn a successful action into an error.
+            return null;
+        }
     }
 
     // --- Safe exact JSON step parameter readers ---
@@ -1893,8 +1944,8 @@ public sealed class ComputerUseService : IDisposable
 
         try { Input.ReleaseAllHeldInputs(releaseCommonModifiers: false); } catch { }
         try { Input.Dispose(); } catch { }
-        try { Uia.Dispose(); } catch { }
         try { State.Dispose(); } catch { }
+        try { Uia.Dispose(); } catch { }
         try { Capture.Dispose(); } catch { }
     }
 }

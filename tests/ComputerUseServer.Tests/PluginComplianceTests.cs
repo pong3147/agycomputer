@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Xunit;
@@ -91,6 +92,7 @@ public class PluginComplianceTests
             "server.py",
             "rules/AGENTS.md",
             "skills/computer-use/SKILL.md",
+            "skills/cdp-browser/SKILL.md",
             "docs/api.md",
             "docs/guidance.md",
             "repl/worker.mjs",
@@ -143,18 +145,35 @@ public class PluginComplianceTests
     }
 
     [Fact]
+    public void CdpBrowserSkillStartsWithFrontmatterAndDocumentsCdpHelper()
+    {
+        string root = RepoLocator.FindRepoRoot();
+        string text = File.ReadAllText(Path.Combine(root, "skills", "cdp-browser", "SKILL.md"));
+        Assert.StartsWith("---", text);
+        Assert.Contains("name: cdp-browser", text);
+        Assert.Contains("description:", text);
+        Assert.Contains("cdp_helper.py", text);
+    }
+
+    [Fact]
     public void AgentsMdHasNoFrontmatterPreservesSpecializationAndAvoidsSingleBrittleId()
     {
         string root = RepoLocator.FindRepoRoot();
         string agentsText = File.ReadAllText(Path.Combine(root, "rules", "AGENTS.md"));
         string skillText = File.ReadAllText(Path.Combine(root, "skills", "computer-use", "SKILL.md"));
+        string cdpSkillText = File.ReadAllText(Path.Combine(root, "skills", "cdp-browser", "SKILL.md"));
         string guidanceText = File.ReadAllText(Path.Combine(root, "docs", "guidance.md"));
         string apiText = File.ReadAllText(Path.Combine(root, "docs", "api.md"));
         string readmeText = File.ReadAllText(Path.Combine(root, "README.md"));
 
         Assert.False(agentsText.TrimStart().StartsWith("---"), "rules/AGENTS.md must not have YAML frontmatter.");
+        Assert.True(
+            Encoding.UTF8.GetByteCount(agentsText) <= 1600,
+            $"rules/AGENTS.md should stay compact (<=1600 UTF-8 bytes), actual: {Encoding.UTF8.GetByteCount(agentsText)}.");
         Assert.Contains("NVDA/센스리더", agentsText);
         Assert.Contains("ego-browser", agentsText);
+        Assert.Contains("cdp-browser", agentsText);
+        Assert.Contains("computer_js", agentsText);
         Assert.Contains("UIPI", agentsText);
         Assert.Contains("Screen Curtain", agentsText);
         Assert.Contains("xvsrd.exe", agentsText);
@@ -180,6 +199,7 @@ public class PluginComplianceTests
         {
             ("rules/AGENTS.md", agentsText),
             ("skills/computer-use/SKILL.md", skillText),
+            ("skills/cdp-browser/SKILL.md", cdpSkillText),
             ("docs/guidance.md", guidanceText),
             ("docs/api.md", apiText),
             ("README.md", readmeText)

@@ -93,19 +93,45 @@ public class McpServerIntegrationTests
     {
         using var mcp = new McpProcessSession();
 
-        // 1. initialize (protocol negotiation)
+        // 1. initialize (protocol negotiation & clean capabilities)
         await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}""");
         var initResp = await mcp.ReadJsonLineAsync();
         Assert.Equal("2025-03-26", initResp["result"]?["protocolVersion"]?.GetValue<string>());
+        var caps = initResp["result"]?["capabilities"]?.AsObject();
+        Assert.NotNull(caps);
+        Assert.True(caps!.ContainsKey("tools"));
+        Assert.False(caps.ContainsKey("resources"), "Unused 'resources' capability should not be advertised.");
+        Assert.False(caps.ContainsKey("prompts"), "Unused 'prompts' capability should not be advertised.");
 
         await mcp.SendLineAsync("""{"jsonrpc":"2.0","method":"notifications/initialized"}""");
 
-        // 2. tools/list: 22 tools including computer_release_all_inputs + full computer_sequence step schema
+        // 2. tools/list: 22 tools, compact schema, annotations, computer_release_all_inputs + full computer_sequence step schema
         await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":2,"method":"tools/list"}""");
         var toolsResp = await mcp.ReadJsonLineAsync();
         var tools = toolsResp["result"]?["tools"]?.AsArray();
         Assert.NotNull(tools);
         Assert.Equal(22, tools!.Count);
+
+        int toolsJsonBytes = Encoding.UTF8.GetByteCount(tools.ToJsonString());
+        Assert.True(toolsJsonBytes <= 18000, $"Expected compact tools/list JSON <= 18000 bytes, actual: {toolsJsonBytes}.");
+
+        var expectedReadOnly = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "computer_list_apps", "computer_list_windows", "computer_get_window",
+            "computer_get_window_state", "computer_inspect_region", "computer_screenshot", "computer_wait"
+        };
+        foreach (var toolNode in tools)
+        {
+            var toolObj = toolNode!.AsObject();
+            string name = toolObj["name"]!.GetValue<string>();
+            var ann = toolObj["annotations"]?.AsObject();
+            Assert.True(ann != null, $"Tool '{name}' is missing MCP annotations.");
+            Assert.True(ann!.ContainsKey("readOnlyHint"), $"Tool '{name}' missing readOnlyHint.");
+            Assert.True(ann.ContainsKey("destructiveHint"), $"Tool '{name}' missing destructiveHint.");
+            Assert.True(ann.ContainsKey("idempotentHint"), $"Tool '{name}' missing idempotentHint.");
+            Assert.True(ann.ContainsKey("openWorldHint"), $"Tool '{name}' missing openWorldHint.");
+            Assert.Equal(expectedReadOnly.Contains(name), ann["readOnlyHint"]!.GetValue<bool>());
+        }
 
         var toolNames = tools.Select(t => t?["name"]?.GetValue<string>() ?? "").ToHashSet(StringComparer.Ordinal);
         Assert.Contains("computer_release_all_inputs", toolNames);
@@ -116,9 +142,17 @@ public class McpServerIntegrationTests
         var getWinState = tools.First(t => t?["name"]?.GetValue<string>() == "computer_get_window_state")!.AsObject();
         var winStateProps = getWinState["inputSchema"]?["properties"]?.AsObject();
         Assert.NotNull(winStateProps?["format"]);
+        Assert.Equal("jpeg", winStateProps?["format"]?["default"]?.GetValue<string>());
         Assert.NotNull(winStateProps?["quality"]);
         Assert.NotNull(winStateProps?["ocr_lang"]);
         Assert.NotNull(winStateProps?["include_popups"]);
+        Assert.NotNull(winStateProps?["include_bounds"]);
+        Assert.False(winStateProps?["include_bounds"]?["default"]?.GetValue<bool>());
+        Assert.Equal(150, winStateProps?["max_elements"]?["default"]?.GetValue<int>());
+        Assert.Equal(1280, winStateProps?["max_width"]?["default"]?.GetValue<int>());
+
+        var screenshotTool = tools.First(t => t?["name"]?.GetValue<string>() == "computer_screenshot")!.AsObject();
+        Assert.Equal(1280, screenshotTool["inputSchema"]?["properties"]?["max_width"]?["default"]?.GetValue<int>());
 
         var seqTool = tools.First(t => t?["name"]?.GetValue<string>() == "computer_sequence")!.AsObject();
         var stepProps = seqTool["inputSchema"]?["properties"]?["steps"]?["items"]?["properties"]?.AsObject();
@@ -191,6 +225,84 @@ public class McpServerIntegrationTests
         Assert.Equal(30, jsResp["id"]?.GetValue<int>());
         Assert.False(jsResp["result"]?["isError"]?.GetValue<bool>());
         Assert.Contains("42", jsResp["result"]?["content"]?[0]?["text"]?.GetValue<string>() ?? "");
+
+        // 8. computer_js oversized output caps cleanly and surfaces warnings via MCP
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"computer_js","arguments":{"code":"write('START_' + 'X'.repeat(25000) + '_END'); return 'ok';"}}}""");
+        var jsCapResp = await mcp.ReadJsonLineAsync(10000);
+        Assert.Equal(31, jsCapResp["id"]?.GetValue<int>());
+        Assert.False(jsCapResp["result"]?["isError"]?.GetValue<bool>());
+        var jsCapPayload = JsonNode.Parse(jsCapResp["result"]?["content"]?[0]?["text"]?.GetValue<string>() ?? "{}")!.AsObject();
+        string? cappedOut = jsCapPayload["output"]?.GetValue<string>();
+        Assert.NotNull(cappedOut);
+        Assert.True(cappedOut!.Length <= JsReplHost.MaxOutputCharsPerEval);
+        var capWarnings = jsCapPayload["warnings"]?.AsArray();
+        Assert.NotNull(capWarnings);
+        Assert.NotEmpty(capWarnings!);
+
+        int exitCode = await mcp.CloseStdinAndWaitForExitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(0, exitCode);
+    }
+
+    [Fact]
+    public async Task McpReleaseAllInputsBypassesToolLockAndCancelsInFlightRequest()
+    {
+        using var mcp = new McpProcessSession();
+
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":60,"method":"tools/call","params":{"name":"computer_wait","arguments":{"ms":10000}}}""");
+        // Deterministic barrier: ping round-trip guarantees request 60 has been read and dispatched.
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":61,"method":"ping"}""");
+        var barrier = await mcp.ReadJsonLineAsync(5000);
+        Assert.Equal(61, barrier["id"]?.GetValue<int>());
+
+        var sw = Stopwatch.StartNew();
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":62,"method":"tools/call","params":{"name":"computer_release_all_inputs","arguments":{"release_common_modifiers":false}}}""");
+
+        // Response order between cancelled id=60 and emergency id=62 can vary under async scheduling.
+        var r1 = await mcp.ReadJsonLineAsync(2500);
+        var r2 = await mcp.ReadJsonLineAsync(2500);
+        sw.Stop();
+        Assert.True(sw.ElapsedMilliseconds < 2500, $"Emergency release took too long: {sw.ElapsedMilliseconds}ms.");
+
+        var byId = new Dictionary<int, JsonObject>
+        {
+            [r1["id"]!.GetValue<int>()] = r1,
+            [r2["id"]!.GetValue<int>()] = r2
+        };
+
+        Assert.True(byId.TryGetValue(62, out var relResp), "Missing response for computer_release_all_inputs (id=62).");
+        Assert.True(byId.TryGetValue(60, out var waitResp), "Missing response for cancelled computer_wait (id=60).");
+
+        Assert.False(relResp!["result"]?["isError"]?.GetValue<bool>());
+        var relPayload = JsonNode.Parse(relResp["result"]?["content"]?[0]?["text"]?.GetValue<string>() ?? "{}")!.AsObject();
+        Assert.Equal("ok", relPayload["status"]?.GetValue<string>());
+        Assert.True((relPayload["cancelledActiveRequests"]?.GetValue<int>() ?? 0) >= 1,
+            "Expected computer_release_all_inputs to cancel at least 1 active request.");
+
+        Assert.True(waitResp!["result"]?["isError"]?.GetValue<bool>());
+        Assert.Contains("cancelled", waitResp["result"]?["content"]?[0]?["text"]?.GetValue<string>() ?? "", StringComparison.OrdinalIgnoreCase);
+
+        int exitCode = await mcp.CloseStdinAndWaitForExitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(0, exitCode);
+    }
+
+    [Fact]
+    public async Task McpLockFreeReadOnlyToolsDoNotBlockBehindLongWait()
+    {
+        using var mcp = new McpProcessSession();
+
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":70,"method":"tools/call","params":{"name":"computer_wait","arguments":{"ms":2500}}}""");
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":71,"method":"tools/call","params":{"name":"computer_list_windows","arguments":{}}}""");
+
+        var sw = Stopwatch.StartNew();
+        var first = await mcp.ReadJsonLineAsync(2000);
+        sw.Stop();
+        Assert.Equal(71, first["id"]?.GetValue<int>());
+        Assert.False(first["result"]?["isError"]?.GetValue<bool>());
+        Assert.True(sw.ElapsedMilliseconds < 1500, $"computer_list_windows was blocked for {sw.ElapsedMilliseconds}ms.");
+
+        var waitDone = await mcp.ReadJsonLineAsync(5000);
+        Assert.Equal(70, waitDone["id"]?.GetValue<int>());
+        Assert.False(waitDone["result"]?["isError"]?.GetValue<bool>());
 
         int exitCode = await mcp.CloseStdinAndWaitForExitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal(0, exitCode);
@@ -435,6 +547,26 @@ public class McpServerIntegrationTests
                 try { proc.Kill(entireProcessTree: true); } catch { }
             }
         }
+    }
+
+    [Fact]
+    public async Task InitializeNegotiatesLatestSupportedVersionForUnknownFutureVersion()
+    {
+        using var mcp = new McpProcessSession();
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":77,"method":"initialize","params":{"protocolVersion":"2099-01-01","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}""");
+        var resp = await mcp.ReadJsonLineAsync(5000);
+        Assert.Equal(77, resp["id"]?.GetValue<int>());
+        Assert.Equal("2025-06-18", resp["result"]?["protocolVersion"]?.GetValue<string>());
+        Assert.Equal(0, await mcp.CloseStdinAndWaitForExitAsync(TimeSpan.FromSeconds(10)));
+    }
+
+    [Fact]
+    public void ProgramParseArgsHandlesDoubleDashValuesAndInvariantCultureDoubles()
+    {
+        var opts = Program.ParseArgs(new[] { "--text", "--foo", "--x", "12.5", "--y=34.75" });
+        Assert.Equal("--foo", opts["text"]);
+        Assert.Equal(12.5, Program.GetNullableDoubleOpt(opts, "x"));
+        Assert.Equal(34.75, Program.GetDoubleOpt(opts, "y", "from-y"));
     }
 
     private static bool AssertIsBoolean(JsonObject obj, string key)

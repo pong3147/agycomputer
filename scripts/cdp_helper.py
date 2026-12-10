@@ -133,9 +133,84 @@ def find_browser_exe(browser: str) -> str:
     raise FileNotFoundError(f"Could not locate {browser} executable.")
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"Unexpected HTTP redirect ({code}) from CDP endpoint to '{newurl}'",
+            headers,
+            fp,
+        )
+
+
+_NO_PROXY_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
+
+
+def validate_launch_url(url: str) -> str:
+    if not isinstance(url, str):
+        raise ValueError("Invalid --url: must be a string.")
+    trimmed = url.strip()
+    if not trimmed:
+        raise ValueError("Invalid --url: cannot be empty.")
+    if any(ch in trimmed for ch in ("\0", "\r", "\n")):
+        raise ValueError("Invalid --url: control characters are not allowed.")
+    if trimmed.startswith("-"):
+        raise ValueError(f"Invalid --url '{trimmed}': URL must not start with '-' (CLI flag injection blocked).")
+    if trimmed.lower() == "about:blank":
+        return "about:blank"
+    parsed = urllib.parse.urlparse(trimmed)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(
+            f"Unsupported --url '{trimmed}': only http://, https://, and about:blank are allowed."
+        )
+    return trimmed
+
+
+def validate_screenshot_out_path(path_str: str) -> str:
+    if not isinstance(path_str, str) or not path_str.strip():
+        raise ValueError("Invalid --out path: cannot be empty.")
+    trimmed = path_str.strip()
+    if "\0" in trimmed:
+        raise ValueError("Invalid --out path: NUL character is not allowed.")
+    if (
+        trimmed.startswith("\\\\")
+        or trimmed.startswith("//")
+        or trimmed.startswith("\\??\\")
+        or trimmed.startswith("\\\\.\\")
+    ):
+        raise ValueError(f"Invalid --out path '{trimmed}': UNC and device paths are not allowed.")
+
+    abs_path = os.path.abspath(trimmed)
+    ext = os.path.splitext(abs_path)[1].lower()
+    if ext not in (".png", ".jpg", ".jpeg"):
+        raise ValueError(
+            f"Invalid --out extension '{ext}': only '.png', '.jpg', and '.jpeg' are allowed."
+        )
+    if os.path.isdir(abs_path):
+        raise ValueError(f"Invalid --out path '{abs_path}': target is an existing directory.")
+    if os.path.islink(abs_path):
+        raise ValueError(f"Invalid --out path '{abs_path}': symlinks are not allowed.")
+
+    cur_dir = os.path.dirname(abs_path)
+    while cur_dir:
+        if os.path.islink(cur_dir):
+            raise ValueError(f"Invalid --out parent directory '{cur_dir}': symlinks are not allowed.")
+        parent = os.path.dirname(cur_dir)
+        if parent == cur_dir:
+            break
+        cur_dir = parent
+
+    return abs_path
+
+
 def fetch_cdp_json(url: str, timeout_s: float = 5.0):
     try:
-        with urllib.request.urlopen(url, timeout=timeout_s) as resp:
+        with _NO_PROXY_OPENER.open(url, timeout=timeout_s) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise RuntimeError(
@@ -168,7 +243,7 @@ def poll_cdp_version(port: int, proc: subprocess.Popen | None, timeout_s: float 
     last_err = ""
     while time.monotonic() < deadline:
         try:
-            with urllib.request.urlopen(url, timeout=1.5) as resp:
+            with _NO_PROXY_OPENER.open(url, timeout=1.5) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
             data = json.loads(raw)
             if isinstance(data, dict) and (data.get("webSocketDebuggerUrl") or data.get("Browser")):
@@ -180,7 +255,7 @@ def poll_cdp_version(port: int, proc: subprocess.Popen | None, timeout_s: float 
         if proc is not None and proc.poll() is not None:
             # Give a tiny grace check in case an existing browser process adopted the tab
             try:
-                with urllib.request.urlopen(url, timeout=1.0) as resp:
+                with _NO_PROXY_OPENER.open(url, timeout=1.0) as resp:
                     data = json.loads(resp.read().decode("utf-8", errors="replace"))
                 if isinstance(data, dict) and (data.get("webSocketDebuggerUrl") or data.get("Browser")):
                     return data
@@ -346,13 +421,42 @@ SNAPSHOT_FRAME_JS = """() => {
 
     const isSensitiveField = (el) => {
         const tag = (el.tagName || '').toLowerCase();
-        if (tag !== 'input' && tag !== 'textarea') return false;
-        const rawType = (el.getAttribute && el.getAttribute('type')) || el.type || '';
-        const type = String(rawType).toLowerCase().trim();
-        if (type === 'password') return true;
+        const role = String((el.getAttribute && el.getAttribute('role')) || '').toLowerCase().trim();
+        const isEditable = (el.getAttribute && el.getAttribute('contenteditable') === 'true') || el.isContentEditable === true;
+        const isTextLike = tag === 'input' || tag === 'textarea' || role === 'textbox' || isEditable;
+        if (!isTextLike) return false;
+
+        if (tag === 'input') {
+            const rawType = (el.getAttribute && el.getAttribute('type')) || el.type || '';
+            const type = String(rawType).toLowerCase().trim();
+            if (type === 'password') return true;
+        }
         const ac = String((el.getAttribute && el.getAttribute('autocomplete')) || '').toLowerCase();
         if (ac && (ac.includes('password') || ac.includes('one-time-code') || ac.includes('cc-number') || ac.includes('cc-csc'))) {
             return true;
+        }
+        if (typeof window !== 'undefined' && window.getComputedStyle) {
+            const cs = window.getComputedStyle(el);
+            if (cs) {
+                const wts = String(cs.webkitTextSecurity || (cs.getPropertyValue && cs.getPropertyValue('-webkit-text-security')) || '').toLowerCase().trim();
+                const ts = String((cs.getPropertyValue && cs.getPropertyValue('text-security')) || '').toLowerCase().trim();
+                if ((wts && wts !== 'none') || (ts && ts !== 'none')) {
+                    return true;
+                }
+            }
+        }
+        if (role === 'textbox' || isEditable) {
+            const dataSens = String((el.getAttribute && el.getAttribute('data-sensitive')) || '').toLowerCase().trim();
+            if (dataSens === 'true' || dataSens === '1') return true;
+            const hint = [
+                (el.getAttribute && el.getAttribute('aria-label')) || '',
+                (el.getAttribute && el.getAttribute('name')) || '',
+                el.id || '',
+                (el.getAttribute && el.getAttribute('placeholder')) || '',
+            ].join(' ').toLowerCase();
+            if (/(?:password|passwd|passcode|otp|one[-_ ]?time|pin[-_ ]?code|비밀번호|보안카드|인증번호)/i.test(hint)) {
+                return true;
+            }
         }
         return false;
     };
@@ -441,6 +545,9 @@ SNAPSHOT_FRAME_JS = """() => {
                 }
             } else if (tag === 'textarea' || tag === 'select') {
                 label = clean((el.getAttribute && el.getAttribute('placeholder')) || el.placeholder || '')
+                    || clean((el.getAttribute && el.getAttribute('title')) || el.title || '');
+            } else if (sensitive) {
+                label = clean((el.getAttribute && el.getAttribute('placeholder')) || '')
                     || clean((el.getAttribute && el.getAttribute('title')) || el.title || '');
             } else {
                 label = clean(el.innerText || el.textContent || '')
@@ -615,16 +722,22 @@ def _inspect_frame_matches(frame, selector: str) -> tuple[list, list]:
     for i in range(cap):
         cand = loc.nth(i)
         try:
-            is_vis = cand.is_visible()
+            try:
+                is_vis = cand.is_visible(timeout=500)
+            except TypeError:
+                is_vis = cand.is_visible()
         except Exception:
             is_vis = False
         if not is_vis:
             continue
         visible_any.append(cand)
         try:
-            is_en = cand.is_enabled()
+            try:
+                is_en = cand.is_enabled(timeout=500)
+            except TypeError:
+                is_en = cand.is_enabled()
         except Exception:
-            is_en = True
+            is_en = False
         if is_en:
             visible_enabled.append(cand)
     return visible_enabled, visible_any
@@ -805,6 +918,7 @@ def main(argv=None):
     if args.cmd == "launch":
         if not (1 <= args.port <= 65535):
             raise ValueError(f"Invalid --port {args.port}; must be between 1 and 65535.")
+        safe_url = validate_launch_url(args.url)
         exe = find_browser_exe(args.browser)
         profile_dir = args.profile_dir or default_profile_dir(args.browser)
         os.makedirs(profile_dir, exist_ok=True)
@@ -813,7 +927,8 @@ def main(argv=None):
             f"--remote-debugging-port={args.port}",
             f"--user-data-dir={profile_dir}",
             "--no-first-run",
-            args.url,
+            "--",
+            safe_url,
         ]
         popen_kwargs = {
             "stdout": subprocess.DEVNULL,
@@ -887,7 +1002,7 @@ def main(argv=None):
                 result = run_snapshot(page, args.frame, args.all_frames, timeout_ms=timeout_ms)
                 safe_print_json(result, indent=2)
             elif args.cmd == "screenshot":
-                out = os.path.abspath(args.out)
+                out = validate_screenshot_out_path(args.out)
                 os.makedirs(os.path.dirname(out), exist_ok=True)
                 page.screenshot(path=out, full_page=args.full_page, timeout=timeout_ms)
                 safe_print_json({
