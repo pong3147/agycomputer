@@ -1754,4 +1754,286 @@ public sealed class UiaEngine : IDisposable
         }
         catch { return null; }
     }
+
+    internal static bool MatchesTargetSelector(
+        string name,
+        string controlType,
+        string ariaRole,
+        string automationId,
+        UiaTargetSelector target)
+    {
+        if (!target.HasAnyCriterion) return false;
+
+        if (target.Name != null && !string.Equals(name, target.Name, StringComparison.Ordinal))
+            return false;
+
+        if (target.AutomationId != null && !string.Equals(automationId, target.AutomationId, StringComparison.Ordinal))
+            return false;
+
+        if (target.Role != null)
+        {
+            string wantedRole = target.Role.Trim();
+            bool roleMatch =
+                string.Equals(controlType, wantedRole, StringComparison.OrdinalIgnoreCase) ||
+                (!string.IsNullOrEmpty(ariaRole) && string.Equals(ariaRole, wantedRole, StringComparison.OrdinalIgnoreCase));
+            if (!roleMatch)
+                return false;
+        }
+
+        return true;
+    }
+
+    internal static bool IsElementVisibleInWindow(bool isOffscreen, NativeMethods.RECT rect, WindowInfo window)
+    {
+        if (isOffscreen || rect.Width <= 0 || rect.Height <= 0)
+            return false;
+
+        int winLeft = window.X;
+        int winTop = window.Y;
+        int winRight = window.X + window.Width;
+        int winBottom = window.Y + window.Height;
+
+        int interLeft = Math.Max(rect.Left, winLeft);
+        int interTop = Math.Max(rect.Top, winTop);
+        int interRight = Math.Min(rect.Right, winRight);
+        int interBottom = Math.Min(rect.Bottom, winBottom);
+        return interRight > interLeft && interBottom > interTop;
+    }
+
+    public static ElementSummaryDto ToElementSummary(CachedElement el, string? value = null, int? cachedIndex = null)
+    {
+        return new ElementSummaryDto
+        {
+            Index = cachedIndex,
+            Role = el.ControlType.ToLowerInvariant(),
+            Name = el.Name,
+            AutomationId = el.AutomationId,
+            Enabled = el.IsEnabled,
+            Focused = el.HasFocus,
+            Password = el.IsPassword,
+            Offscreen = el.IsOffscreen,
+            Bounds = new ElementBoundsDto
+            {
+                X = el.RelX,
+                Y = el.RelY,
+                Width = el.RelWidth,
+                Height = el.RelHeight
+            },
+            Actions = new List<string>(el.Actions),
+            Value = el.IsPassword ? null : (string.IsNullOrEmpty(value) ? null : value)
+        };
+    }
+
+    public static void ReleaseElements(IEnumerable<CachedElement>? elements)
+    {
+        if (elements == null) return;
+        foreach (var cached in elements)
+        {
+            var com = cached.Element;
+            cached.Element = null;
+            ReleaseComSafe(com);
+        }
+    }
+
+    /// <summary>
+    /// Searches a live window's UIA tree for elements matching <paramref name="target"/>
+    /// (name, role, automationId). Callers MUST call <see cref="ReleaseElements"/> on the returned list.
+    /// </summary>
+    public (List<(CachedElement Element, string? Value)> Matches, bool Truncated) FindElementsByTarget(
+        WindowInfo window,
+        UiaTargetSelector target,
+        bool visibleOnly = true,
+        int maxNodesVisited = 1500,
+        int maxDepth = 24,
+        int timeoutMs = 2500,
+        CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (target == null || !target.HasAnyCriterion)
+        {
+            throw new ComputerUseException(
+                ComputerUseErrorCodes.InvalidArgument,
+                "uia_target",
+                "none",
+                "target selector requires at least one non-empty field: name, role, or automationId.");
+        }
+
+        var matches = new List<(CachedElement Element, string? Value)>();
+        bool truncated = false;
+        int visited = 0;
+        int matchIdx = 0;
+        DateTime capturedAtUtc = DateTime.UtcNow;
+        var sw = Stopwatch.StartNew();
+
+        IUIAutomationCacheRequest? cacheReq = null;
+        IUIAutomationTreeWalker? walker = null;
+        IUIAutomationElement? root = null;
+        var retainedSet = new HashSet<IUIAutomationElement>(ReferenceEqualityComparer.Instance);
+        IntPtr targetHwnd = new(window.Id);
+
+        try
+        {
+            cacheReq = CreateElementCacheRequest();
+            walker = _uia.ControlViewWalker;
+            root = _uia.ElementFromHandleBuildCache(targetHwnd, cacheReq);
+            if (root == null)
+                return (matches, false);
+
+            void Walk(IUIAutomationElement el, int depth)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (visited >= maxNodesVisited || sw.ElapsedMilliseconds > timeoutMs)
+                {
+                    truncated = true;
+                    return;
+                }
+
+                visited++;
+
+                int ctrlType = GetCachedInt(el, UIA_ControlTypePropertyId, 50025);
+                string typeName = ControlTypeNames.TryGetValue(ctrlType, out var tn) ? tn : $"Control({ctrlType})";
+                bool isOffscreen = GetCachedBool(el, UIA_IsOffscreenPropertyId, false);
+                bool isPassword = GetCachedBool(el, UIA_IsPasswordPropertyId, false);
+                bool isEnabled = GetCachedBool(el, UIA_IsEnabledPropertyId, true);
+                bool isFocusable = GetCachedBool(el, UIA_IsKeyboardFocusablePropertyId, false);
+                bool hasFocus = GetCachedBool(el, UIA_HasKeyboardFocusPropertyId, false);
+                string rawName = GetCachedString(el, UIA_NamePropertyId);
+                string rawAutoId = GetCachedString(el, UIA_AutomationIdPropertyId);
+                string name = SanitizeText(rawName, 140);
+                string autoId = SanitizeText(rawAutoId, 60);
+                string className = SanitizeText(GetCachedString(el, UIA_ClassNamePropertyId), 50);
+                string ariaRole = SanitizeText(GetCachedString(el, UIA_AriaRolePropertyId), 30);
+                var rect = GetCachedRect(el);
+
+                bool visible = IsElementVisibleInWindow(isOffscreen, rect, window);
+                bool matched = (!visibleOnly || visible) &&
+                               (MatchesTargetSelector(rawName, typeName, ariaRole, rawAutoId, target) ||
+                                MatchesTargetSelector(name, typeName, ariaRole, autoId, target));
+                if (matched)
+                {
+                    bool hasInvoke = GetCachedBool(el, UIA_IsInvokePatternAvailablePropertyId, false);
+                    bool hasValue = GetCachedBool(el, UIA_IsValuePatternAvailablePropertyId, false);
+                    bool hasToggle = GetCachedBool(el, UIA_IsTogglePatternAvailablePropertyId, false);
+                    bool hasSelect = GetCachedBool(el, UIA_IsSelectionItemPatternAvailablePropertyId, false);
+                    bool hasExpand = GetCachedBool(el, UIA_IsExpandCollapsePatternAvailablePropertyId, false);
+                    bool hasScroll = GetCachedBool(el, UIA_IsScrollPatternAvailablePropertyId, false);
+                    bool hasScrollItem = GetCachedBool(el, UIA_IsScrollItemPatternAvailablePropertyId, false);
+                    bool hasRange = GetCachedBool(el, UIA_IsRangeValuePatternAvailablePropertyId, false);
+                    bool isReadOnly = hasValue && GetCachedBool(el, UIA_ValueIsReadOnlyPropertyId, false);
+                    bool rangeReadOnly = hasRange && GetCachedBool(el, UIA_RangeValueIsReadOnlyPropertyId, false);
+                    int expandState = hasExpand ? GetCachedInt(el, UIA_ExpandCollapseStatePropertyId, -1) : -1;
+                    string valueStr = (hasValue && !isPassword)
+                        ? SanitizeText(GetCachedString(el, UIA_ValueValuePropertyId), 120)
+                        : "";
+
+                    var actions = new List<string>();
+                    if (hasInvoke) actions.Add("Invoke");
+                    if (hasValue && !isReadOnly) actions.Add("SetValue");
+                    if (hasToggle) actions.Add("Toggle");
+                    if (hasSelect) actions.Add("Select");
+                    if (hasExpand && expandState != 3) actions.Add(expandState == 1 ? "Collapse" : "Expand");
+                    if (hasScroll) actions.Add("Scroll");
+                    if (hasScrollItem && isOffscreen) actions.Add("ScrollIntoView");
+                    if (hasRange && !rangeReadOnly) { actions.Add("Increment"); actions.Add("Decrement"); }
+                    if (isFocusable && actions.Count == 0 && AlwaysInteractiveTypes.Contains(ctrlType)) actions.Add("Focus");
+
+                    var cached = new CachedElement
+                    {
+                        Index = matchIdx++,
+                        ControlTypeId = ctrlType,
+                        ControlType = typeName,
+                        Name = name,
+                        AutomationId = autoId,
+                        ClassName = className,
+                        AriaRole = ariaRole,
+                        ScreenX = rect.Left,
+                        ScreenY = rect.Top,
+                        ScreenWidth = rect.Width,
+                        ScreenHeight = rect.Height,
+                        RelX = rect.Left - window.X,
+                        RelY = rect.Top - window.Y,
+                        RelWidth = rect.Width,
+                        RelHeight = rect.Height,
+                        IsEnabled = isEnabled,
+                        HasFocus = hasFocus,
+                        IsPassword = isPassword,
+                        IsFocusable = isFocusable,
+                        IsOffscreen = isOffscreen,
+                        IsReadOnly = isReadOnly || rangeReadOnly,
+                        Actions = actions,
+                        Element = el,
+                        RuntimeId = TryGetCachedRuntimeId(el),
+                        CapturedAtUtc = capturedAtUtc
+                    };
+
+                    retainedSet.Add(el);
+                    matches.Add((cached, string.IsNullOrEmpty(valueStr) ? null : valueStr));
+                }
+
+                if (depth >= maxDepth)
+                {
+                    IUIAutomationElement? probe = null;
+                    try { probe = walker.GetFirstChildElementBuildCache(el, cacheReq); } catch { }
+                    if (probe != null)
+                    {
+                        truncated = true;
+                        ReleaseComSafe(probe);
+                    }
+                    return;
+                }
+
+                IUIAutomationElement? child = null;
+                try { child = walker.GetFirstChildElementBuildCache(el, cacheReq); } catch { }
+
+                while (child != null)
+                {
+                    if (ct.IsCancellationRequested)
+                    {
+                        ReleaseComSafe(child);
+                        ct.ThrowIfCancellationRequested();
+                    }
+                    if (visited >= maxNodesVisited || sw.ElapsedMilliseconds > timeoutMs)
+                    {
+                        ReleaseComSafe(child);
+                        truncated = true;
+                        break;
+                    }
+
+                    IUIAutomationElement? next = null;
+                    try { next = walker.GetNextSiblingElementBuildCache(child, cacheReq); } catch { }
+
+                    try
+                    {
+                        Walk(child, depth + 1);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        if (!retainedSet.Contains(child)) ReleaseComSafe(child);
+                        ReleaseComSafe(next);
+                        throw;
+                    }
+                    catch { }
+
+                    if (!retainedSet.Contains(child))
+                        ReleaseComSafe(child);
+
+                    child = next;
+                }
+            }
+
+            Walk(root, 0);
+            return (matches, truncated);
+        }
+        catch
+        {
+            ReleaseElements(matches.Select(m => m.Element));
+            throw;
+        }
+        finally
+        {
+            if (root != null && !retainedSet.Contains(root)) ReleaseComSafe(root);
+            ReleaseComSafe(walker);
+            ReleaseComSafe(cacheReq);
+        }
+    }
 }

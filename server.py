@@ -185,25 +185,15 @@ def run_with_job(cmd: list[str], env: dict[str, str] | None = None) -> int:
             except OSError as exc:
                 sys.stderr.write(f"Warning: could not assign child to Job Object: {exc}\n")
 
-        def _graceful_stop(child: subprocess.Popen, wait_timeout: float = 2.0) -> None:
+        def _graceful_stop(child: subprocess.Popen, wait_timeout: float = 1.5) -> None:
             if child.poll() is not None:
                 return
-            # On Windows, proc.terminate() calls TerminateProcess immediately, bypassing child
-            # shutdown hooks (ReleaseAllHeldInputs). Close stdin first so the MCP server can
-            # drain on EOF and release held inputs cleanly before falling back to terminate/kill.
-            if child.stdin is not None:
-                try:
-                    child.stdin.close()
-                except OSError:
-                    pass
-            try:
-                child.wait(timeout=wait_timeout)
-                return
-            except subprocess.TimeoutExpired:
-                pass
+            # Stdin is inherited directly by the child MCP server (zero proxy overhead), so normal client
+            # shutdown delivers EOF directly to ComputerUseServer.exe which drains and releases held inputs.
+            # This handler runs only on explicit SIGTERM / KeyboardInterrupt to ensure the child exits cleanly.
             try:
                 child.terminate()
-                child.wait(timeout=1.5)
+                child.wait(timeout=wait_timeout)
             except Exception:
                 try:
                     child.kill()

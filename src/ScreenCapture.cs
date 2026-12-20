@@ -103,6 +103,10 @@ public sealed class ScreenCapture : IDisposable
     public string? LastOcrWarning { get; private set; }
 
     public bool TryWarmUpWgc(out string? error) => _wgc.TryWarmUpDevice(out error);
+    public void NotifyWindowInput(IntPtr hwnd) => _wgc.NotifyWindowInput(hwnd);
+    public void InvalidateWgcSession(IntPtr hwnd) => _wgc.InvalidateSession(hwnd);
+    public void PruneWgcSessions() => _wgc.PruneIdleAndClosedSessions();
+    internal int CachedWgcSessionCount => _wgc.CachedSessionCount;
 
     public ScreenCapture() : this(null)
     {
@@ -1235,7 +1239,8 @@ public sealed class ScreenCapture : IDisposable
         CancellationToken ct = default,
         bool? isOccluded = null,
         bool? screenCurtainActive = null,
-        bool allowOccludedScreenFallback = false)
+        bool allowOccludedScreenFallback = false,
+        PixelRect? cropRegion = null)
     {
         // Validate output_path and format early before spending time on capture.
         string? resolvedOutputPath = null;
@@ -1263,8 +1268,42 @@ public sealed class ScreenCapture : IDisposable
         Bitmap cropped = raw.Bitmap;
         try
         {
+            BgraFrame? baselineFrame = !isPopup ? BgraFrame.FromBitmap(cropped) : null;
+
+            int originX = raw.OriginRect.Left;
+            int originY = raw.OriginRect.Top;
             int physW = raw.OriginRect.Width > 0 ? raw.OriginRect.Width : cropped.Width;
             int physH = raw.OriginRect.Height > 0 ? raw.OriginRect.Height : cropped.Height;
+
+            if (cropRegion.HasValue)
+            {
+                var cr = cropRegion.Value;
+                if (cr.X < 0 || cr.Y < 0 || cr.Width <= 0 || cr.Height <= 0 ||
+                    cr.X + cr.Width > physW || cr.Y + cr.Height > physH)
+                {
+                    throw new ComputerUseException(
+                        ComputerUseErrorCodes.InvalidArgument,
+                        "get_window_state",
+                        "none",
+                        $"Region ({cr.X},{cr.Y},{cr.Width}x{cr.Height}) must fit within the {physW}x{physH} window frame.");
+                }
+
+                double fullScaleX = physW / (double)cropped.Width;
+                double fullScaleY = physH / (double)cropped.Height;
+                int bx = Math.Clamp((int)Math.Round(cr.X / fullScaleX), 0, cropped.Width - 1);
+                int by = Math.Clamp((int)Math.Round(cr.Y / fullScaleY), 0, cropped.Height - 1);
+                int bw = Math.Clamp((int)Math.Round(cr.Width / fullScaleX), 1, cropped.Width - bx);
+                int bh = Math.Clamp((int)Math.Round(cr.Height / fullScaleY), 1, cropped.Height - by);
+
+                var sub = cropped.Clone(new Rectangle(bx, by, bw, bh), PixelFormat.Format32bppArgb);
+                cropped.Dispose();
+                cropped = sub;
+
+                originX = raw.OriginRect.Left + (int)Math.Round(bx * fullScaleX);
+                originY = raw.OriginRect.Top + (int)Math.Round(by * fullScaleY);
+                physW = Math.Max(1, (int)Math.Round(bw * fullScaleX));
+                physH = Math.Max(1, (int)Math.Round(bh * fullScaleY));
+            }
 
             if (maxWidth > 0 && cropped.Width > maxWidth)
             {
@@ -1288,18 +1327,19 @@ public sealed class ScreenCapture : IDisposable
 
             if (willAnnotate)
             {
-                DrawSetOfMarks(cropped, annotateElements!, raw.OriginRect.Left, raw.OriginRect.Top, scaleX, scaleY);
+                DrawSetOfMarks(cropped, annotateElements!, originX, originY, scaleX, scaleY);
             }
 
             LastCaptureWarning = raw.Warnings.Count > 0 ? string.Join(" ", raw.Warnings) : null;
 
             return SaveAndRegister(
-                cropped, state, win.Id, raw.OriginRect.Left, raw.OriginRect.Top, physW, physH,
+                cropped, state, win.Id, originX, originY, physW, physH,
                 raw.VisibleBounds.Width, raw.VisibleBounds.Height,
-                zIndex, raw.Method, isPopup, resolvedOutputPath, resolvedFormat, quality,
+                zIndex, cropRegion.HasValue ? $"{raw.Method}_region" : raw.Method, isPopup, resolvedOutputPath, resolvedFormat, quality,
                 preserveLosslessForOcr, preAnnotateLosslessPng,
                 raw.OccludedFallback, raw.ScreenCurtainActive, raw.Warnings,
-                windowOriginX: raw.VisibleBounds.Left, windowOriginY: raw.VisibleBounds.Top);
+                windowOriginX: raw.VisibleBounds.Left, windowOriginY: raw.VisibleBounds.Top,
+                baselineFrame: baselineFrame);
         }
         finally
         {
@@ -1400,6 +1440,8 @@ public sealed class ScreenCapture : IDisposable
                         "Screen Curtain is active; region was captured privately via WGC/PrintWindow without disabling Screen Curtain.");
                 }
 
+                var baselineFrame = BgraFrame.FromBitmap(fullBmp);
+
                 var (info, cached) = SaveAndRegister(
                     outputBmp, state, win.Id, originX, originY, regionPhysW, regionPhysH,
                     raw.VisibleBounds.Width, raw.VisibleBounds.Height,
@@ -1408,7 +1450,8 @@ public sealed class ScreenCapture : IDisposable
                     precomputedLosslessPngBytes: null,
                     occludedFallback: raw.OccludedFallback, screenCurtainActive: raw.ScreenCurtainActive,
                     warnings: warnings,
-                    windowOriginX: raw.VisibleBounds.Left, windowOriginY: raw.VisibleBounds.Top);
+                    windowOriginX: raw.VisibleBounds.Left, windowOriginY: raw.VisibleBounds.Top,
+                    baselineFrame: baselineFrame);
 
                 state.RegisterScreenshot(cached);
 
@@ -1708,6 +1751,610 @@ public sealed class ScreenCapture : IDisposable
         return deleted;
     }
 
+    private static BgraFrame SliceBgraFrame(BgraFrame src, Rectangle rect)
+    {
+        if (rect.X == 0 && rect.Y == 0 && rect.Width == src.Width && rect.Height == src.Height)
+            return src;
+
+        int dstStride = checked(rect.Width * 4);
+        byte[] dst = new byte[checked(dstStride * rect.Height)];
+        for (int y = 0; y < rect.Height; y++)
+        {
+            System.Buffer.BlockCopy(src.Pixels, (rect.Y + y) * src.Stride + rect.X * 4, dst, y * dstStride, dstStride);
+        }
+        return new BgraFrame(rect.Width, rect.Height, dst, dstStride);
+    }
+
+    public async Task<ReadPixelsResult> ReadWindowPixelsAsync(
+        WindowInfo win,
+        SessionState state,
+        IReadOnlyList<PixelPoint> points,
+        string? screenshotId = null,
+        long afterSerial = 0,
+        int waitMs = 0,
+        bool preferWgc = true,
+        CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (points == null || points.Count == 0)
+        {
+            throw new ComputerUseException(
+                ComputerUseErrorCodes.InvalidArgument,
+                "read_pixels",
+                "none",
+                "points must contain at least one {x, y} coordinate.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(screenshotId))
+        {
+            var cached = state.GetScreenshot(screenshotId);
+            if (cached == null || cached.WindowId != win.Id)
+            {
+                throw new ComputerUseException(
+                    ComputerUseErrorCodes.Stale,
+                    "read_pixels",
+                    "none",
+                    $"screenshot_id '{screenshotId}' was not found for window {win.Id} or has expired.");
+            }
+            if (cached.BaselineFrame == null)
+            {
+                throw new ComputerUseException(
+                    ComputerUseErrorCodes.Stale,
+                    "read_pixels",
+                    "none",
+                    $"Baseline pixel buffer for screenshot_id '{screenshotId}' is no longer in memory. Capture a fresh screenshot with computer_get_window_state.");
+            }
+
+            int winW = cached.WindowWidth > 0 ? cached.WindowWidth : cached.BaselineFrame.Width;
+            int winH = cached.WindowHeight > 0 ? cached.WindowHeight : cached.BaselineFrame.Height;
+            double sx = cached.BaselineFrame.Width / (double)winW;
+            double sy = cached.BaselineFrame.Height / (double)winH;
+            var mappedBase = new PixelPoint[points.Count];
+            for (int i = 0; i < points.Count; i++)
+            {
+                var pt = points[i];
+                if (pt.X < 0 || pt.Y < 0 || pt.X >= winW || pt.Y >= winH)
+                {
+                    throw new ComputerUseException(
+                        ComputerUseErrorCodes.InvalidArgument,
+                        "read_pixels",
+                        "none",
+                        $"Pixel coordinate ({pt.X}, {pt.Y}) is outside baseline window bounds ({winW}x{winH}).");
+                }
+                mappedBase[i] = new PixelPoint(
+                    Math.Clamp((int)Math.Round(pt.X * sx), 0, cached.BaselineFrame.Width - 1),
+                    Math.Clamp((int)Math.Round(pt.Y * sy), 0, cached.BaselineFrame.Height - 1));
+            }
+
+            int[] baseColors = cached.BaselineFrame.ReadPixelsRgb(mappedBase);
+            return new ReadPixelsResult
+            {
+                Status = "ok",
+                WindowId = win.Id,
+                Colors = baseColors,
+                HexColors = baseColors.Select(PixelDiff.FormatHexRgb).ToArray(),
+                Serial = 0,
+                Source = "baseline",
+                ScreenshotId = screenshotId
+            };
+        }
+
+        IntPtr hwnd = new(win.Id);
+        if (!IsWindow(hwnd))
+        {
+            throw new ComputerUseException(
+                ComputerUseErrorCodes.NoWindow,
+                "read_pixels",
+                "none",
+                $"Window {win.Id} no longer exists.");
+        }
+        if (IsIconic(hwnd))
+        {
+            throw new ComputerUseException(
+                ComputerUseErrorCodes.NotReady,
+                "read_pixels",
+                "none",
+                $"Window {win.Id} ('{win.Title}') is minimized. Call computer_activate_window first.");
+        }
+
+        if (!GetWindowRect(hwnd, out RECT winRect) || winRect.Width <= 0 || winRect.Height <= 0)
+        {
+            throw new ComputerUseException(
+                ComputerUseErrorCodes.NotReady,
+                "read_pixels",
+                "none",
+                $"Window {win.Id} has no visible area.");
+        }
+
+        RECT extRect = WindowManager.GetVisibleBounds(hwnd);
+        if (extRect.Width <= 0 || extRect.Height <= 0)
+            extRect = winRect;
+
+        // Validate user coordinates against visible window bounds first.
+        for (int i = 0; i < points.Count; i++)
+        {
+            var pt = points[i];
+            if (pt.X < 0 || pt.Y < 0 || pt.X >= extRect.Width || pt.Y >= extRect.Height)
+            {
+                throw new ComputerUseException(
+                    ComputerUseErrorCodes.InvalidArgument,
+                    "read_pixels",
+                    "none",
+                    $"Pixel coordinate ({pt.X}, {pt.Y}) is outside visible window bounds ({extRect.Width}x{extRect.Height}).");
+            }
+        }
+
+        // Fast path: WGC persistent session + D3D11 1x1 GPU staging readback.
+        if (preferWgc && _wgc.IsSupported)
+        {
+            int borderOffsetX = Math.Max(0, extRect.Left - winRect.Left);
+            int borderOffsetY = Math.Max(0, extRect.Top - winRect.Top);
+
+            // Try with DWM border offset first; if the WGC surface is borderless/smaller and rejects an edge point,
+            // fall back cleanly to zero-offset GPU sampling before abandoning the WGC fast path.
+            var translatedPoints = new PixelPoint[points.Count];
+            for (int i = 0; i < points.Count; i++)
+            {
+                translatedPoints[i] = new PixelPoint(points[i].X + borderOffsetX, points[i].Y + borderOffsetY);
+            }
+
+            (int[] Colors, int FullWidth, int FullHeight, long Serial)? sampled = null;
+            int usedOffsetX = borderOffsetX;
+            int usedOffsetY = borderOffsetY;
+            try
+            {
+                sampled = await _wgc.TrySampleWindowPixelsAsync(hwnd, translatedPoints, afterSerial, waitMs, ct).ConfigureAwait(false);
+            }
+            catch (ComputerUseException ex) when (ex.Code == ComputerUseErrorCodes.InvalidArgument && (borderOffsetX > 0 || borderOffsetY > 0))
+            {
+                usedOffsetX = 0;
+                usedOffsetY = 0;
+                try
+                {
+                    sampled = await _wgc.TrySampleWindowPixelsAsync(hwnd, points, afterSerial, waitMs, ct).ConfigureAwait(false);
+                }
+                catch (ComputerUseException ex2) when (ex2.Code == ComputerUseErrorCodes.InvalidArgument)
+                {
+                    sampled = null;
+                }
+            }
+            catch (ComputerUseException ex) when (ex.Code == ComputerUseErrorCodes.InvalidArgument)
+            {
+                sampled = null;
+            }
+
+            if (sampled != null)
+            {
+                var (cropRect, _) = ComputeWgcCropAndPhysicalOrigin(new Size(sampled.Value.FullWidth, sampled.Value.FullHeight), winRect, extRect);
+                int actualOffsetX = cropRect?.X ?? 0;
+                int actualOffsetY = cropRect?.Y ?? 0;
+                int targetW = cropRect?.Width ?? sampled.Value.FullWidth;
+                int targetH = cropRect?.Height ?? sampled.Value.FullHeight;
+                bool sizeMatches = Math.Abs(targetW - extRect.Width) <= 2 && Math.Abs(targetH - extRect.Height) <= 2;
+
+                if (actualOffsetX == usedOffsetX && actualOffsetY == usedOffsetY && sizeMatches)
+                {
+                    return new ReadPixelsResult
+                    {
+                        Status = "ok",
+                        WindowId = win.Id,
+                        Colors = sampled.Value.Colors,
+                        HexColors = sampled.Value.Colors.Select(PixelDiff.FormatHexRgb).ToArray(),
+                        Serial = sampled.Value.Serial,
+                        Source = "wgc_gpu"
+                    };
+                }
+
+                double sx = targetW / (double)Math.Max(1, extRect.Width);
+                double sy = targetH / (double)Math.Max(1, extRect.Height);
+                var adjusted = new PixelPoint[points.Count];
+                for (int i = 0; i < points.Count; i++)
+                {
+                    int ax = Math.Clamp(actualOffsetX + (int)Math.Round(points[i].X * sx), 0, sampled.Value.FullWidth - 1);
+                    int ay = Math.Clamp(actualOffsetY + (int)Math.Round(points[i].Y * sy), 0, sampled.Value.FullHeight - 1);
+                    adjusted[i] = new PixelPoint(ax, ay);
+                }
+                var resampled = await _wgc.TrySampleWindowPixelsAsync(hwnd, adjusted, afterSerial: 0, waitMs: 0, ct).ConfigureAwait(false);
+                if (resampled != null)
+                {
+                    return new ReadPixelsResult
+                    {
+                        Status = "ok",
+                        WindowId = win.Id,
+                        Colors = resampled.Value.Colors,
+                        HexColors = resampled.Value.Colors.Select(PixelDiff.FormatHexRgb).ToArray(),
+                        Serial = resampled.Value.Serial,
+                        Source = "wgc_gpu"
+                    };
+                }
+            }
+        }
+
+        // Fallback: occluded-safe 3-tier raw bitmap capture (respects Screen Curtain guard).
+        var raw = await CaptureRawWindowBitmapAsync(
+            hwnd, preferWgc: preferWgc, isOccluded: null, screenCurtainActive: null,
+            allowOccludedScreenFallback: false, ct: ct).ConfigureAwait(false);
+
+        if (raw.Bitmap == null)
+        {
+            string reason = raw.Warnings.Count > 0
+                ? string.Join(" ", raw.Warnings)
+                : $"Failed to capture window {win.Id} for read_pixels.";
+            throw new ComputerUseException(ComputerUseErrorCodes.CaptureFailed, "read_pixels", "none", reason);
+        }
+
+        using (raw.Bitmap)
+        {
+            var frame = BgraFrame.FromBitmap(raw.Bitmap);
+            double sx = frame.Width / (double)Math.Max(1, extRect.Width);
+            double sy = frame.Height / (double)Math.Max(1, extRect.Height);
+            var mapped = new PixelPoint[points.Count];
+            for (int i = 0; i < points.Count; i++)
+            {
+                mapped[i] = new PixelPoint(
+                    Math.Clamp((int)Math.Round(points[i].X * sx), 0, frame.Width - 1),
+                    Math.Clamp((int)Math.Round(points[i].Y * sy), 0, frame.Height - 1));
+            }
+            int[] colors = frame.ReadPixelsRgb(mapped);
+            return new ReadPixelsResult
+            {
+                Status = "ok",
+                WindowId = win.Id,
+                Colors = colors,
+                HexColors = colors.Select(PixelDiff.FormatHexRgb).ToArray(),
+                Serial = 0,
+                Source = raw.Method
+            };
+        }
+    }
+
+    public async Task<WaitForChangeResult> WaitForWindowChangeAsync(
+        WindowInfo win,
+        SessionState state,
+        string afterScreenshotId,
+        string? regionPreset = null,
+        double? x = null,
+        double? y = null,
+        double? width = null,
+        double? height = null,
+        int timeoutMs = 5000,
+        bool preferWgc = true,
+        string? format = null,
+        int quality = 85,
+        bool throwOnTimeout = false,
+        CancellationToken ct = default,
+        int maxWidth = DefaultWindowMaxWidth)
+    {
+        ct.ThrowIfCancellationRequested();
+        string resolvedFormat = NormalizeImageFormat(format);
+
+        if (string.IsNullOrWhiteSpace(afterScreenshotId))
+        {
+            throw new ComputerUseException(
+                ComputerUseErrorCodes.InvalidArgument,
+                "wait_for_change",
+                "none",
+                "after_screenshot_id (or after_id) is required.");
+        }
+
+        var baselineShot = state.GetScreenshot(afterScreenshotId);
+        if (baselineShot == null || baselineShot.WindowId != win.Id || baselineShot.BaselineFrame == null)
+        {
+            throw new ComputerUseException(
+                ComputerUseErrorCodes.Stale,
+                "wait_for_change",
+                "none",
+                $"Baseline screenshot '{afterScreenshotId}' for window {win.Id} was not found or has expired. Capture a fresh screenshot with computer_get_window_state first.");
+        }
+
+        var baseline = baselineShot.BaselineFrame;
+        double baseScaleX = (baselineShot.WindowWidth > 0 ? baselineShot.WindowWidth : baseline.Width) / (double)baseline.Width;
+        double baseScaleY = (baselineShot.WindowHeight > 0 ? baselineShot.WindowHeight : baseline.Height) / (double)baseline.Height;
+        PixelRect? searchRegion = null;
+        if (!string.IsNullOrWhiteSpace(regionPreset) || x.HasValue || y.HasValue || width.HasValue || height.HasValue)
+        {
+            var (rx, ry, rw, rh, _) = ResolveRegionRect(
+                baseline.Width, baseline.Height, regionPreset, x, y, width, height, baseScaleX, baseScaleY);
+            searchRegion = new PixelRect(rx, ry, rw, rh);
+        }
+
+        IntPtr hwnd = new(win.Id);
+        var curtain = _windowManager.DetectScreenCurtain(win.Id);
+        int clampedTimeout = Math.Clamp(timeoutMs, 0, 60000);
+        bool useWgc = preferWgc && _wgc.IsSupported &&
+                      !baselineShot.CaptureMethod.StartsWith("print_window", StringComparison.OrdinalIgnoreCase);
+
+        var sw = Stopwatch.StartNew();
+        long lastSerial = 0;
+        long lastSessionId = 0;
+        bool hasCachedWgcLayout = false;
+        int cachedWgcFullW = 0;
+        int cachedWgcFullH = 0;
+        int cachedWgcOffsetX = 0;
+        int cachedWgcOffsetY = 0;
+        int cachedWgcVisibleW = 0;
+        int cachedWgcVisibleH = 0;
+
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!IsWindow(hwnd))
+            {
+                throw new ComputerUseException(
+                    ComputerUseErrorCodes.NoWindow,
+                    "wait_for_change",
+                    "none",
+                    $"Window {win.Id} closed while waiting for change.");
+            }
+            if (IsIconic(hwnd))
+            {
+                throw new ComputerUseException(
+                    ComputerUseErrorCodes.NotReady,
+                    "wait_for_change",
+                    "none",
+                    $"Window {win.Id} became minimized while waiting for change.");
+            }
+
+            if (!GetWindowRect(hwnd, out RECT winRect) || winRect.Width <= 0 || winRect.Height <= 0)
+            {
+                throw new ComputerUseException(
+                    ComputerUseErrorCodes.NotReady,
+                    "wait_for_change",
+                    "none",
+                    $"Window {win.Id} has no visible area.");
+            }
+            RECT extRect = WindowManager.GetVisibleBounds(hwnd);
+            if (extRect.Width <= 0 || extRect.Height <= 0)
+                extRect = winRect;
+
+            BgraFrame? currentVisible = null;
+            string captureMethod = "wgc";
+            RECT originRect = extRect;
+            var warnings = new List<string>();
+            bool occludedFallback = false;
+            bool handledViaPartialReadback = false;
+
+            int remainingMs = clampedTimeout == 0 ? 0 : Math.Max(0, clampedTimeout - (int)sw.ElapsedMilliseconds);
+
+            if (useWgc)
+            {
+                int waitSlice = clampedTimeout == 0
+                    ? 1
+                    : (lastSerial == 0
+                        ? Math.Min(850, Math.Max(150, remainingMs))
+                        : Math.Min(250, Math.Max(15, remainingMs)));
+                long effectiveAfter = clampedTimeout == 0 ? 0 : lastSerial;
+
+                // GPU partial-region fast path: once WGC surface layout is known and matches baseline dimensions,
+                // read back only the requested searchRegion from the GPU until a real visual diff appears.
+                if (searchRegion.HasValue && hasCachedWgcLayout &&
+                    cachedWgcVisibleW == baseline.Width && cachedWgcVisibleH == baseline.Height &&
+                    cachedWgcOffsetX + searchRegion.Value.X + searchRegion.Value.Width <= cachedWgcFullW &&
+                    cachedWgcOffsetY + searchRegion.Value.Y + searchRegion.Value.Height <= cachedWgcFullH)
+                {
+                    var gpuRegion = new PixelRect(
+                        cachedWgcOffsetX + searchRegion.Value.X,
+                        cachedWgcOffsetY + searchRegion.Value.Y,
+                        searchRegion.Value.Width,
+                        searchRegion.Value.Height);
+
+                    var subFrame = await _wgc.TryCaptureWindowBgraAsync(
+                        hwnd, region: gpuRegion, afterSerial: effectiveAfter, timeoutMs: waitSlice, ct: ct).ConfigureAwait(false);
+                    if (subFrame != null)
+                    {
+                        if (lastSessionId != 0 && subFrame.Value.SessionId != lastSessionId)
+                        {
+                            lastSerial = 0;
+                            hasCachedWgcLayout = false;
+                        }
+                        lastSessionId = subFrame.Value.SessionId;
+                        lastSerial = subFrame.Value.Serial;
+
+                        if (subFrame.Value.FullWidth == cachedWgcFullW &&
+                            subFrame.Value.FullHeight == cachedWgcFullH &&
+                            subFrame.Value.Frame.Width == searchRegion.Value.Width &&
+                            subFrame.Value.Frame.Height == searchRegion.Value.Height)
+                        {
+                            handledViaPartialReadback = true;
+                            if (PixelDiff.ComputeChangedBoundsAgainstRegion(baseline, subFrame.Value.Frame, searchRegion.Value, out _))
+                            {
+                                // Change detected in region: pull full cached frame with zero wait to store updated baseline.
+                                var fullNow = await _wgc.TryCaptureWindowBgraAsync(
+                                    hwnd, region: null, afterSerial: 0, timeoutMs: 250, ct: ct).ConfigureAwait(false);
+                                if (fullNow != null)
+                                {
+                                    lastSessionId = fullNow.Value.SessionId;
+                                    lastSerial = fullNow.Value.Serial;
+                                    var (cropRect, physOrigin) = ComputeWgcCropAndPhysicalOrigin(
+                                        new Size(fullNow.Value.Frame.Width, fullNow.Value.Frame.Height), winRect, extRect);
+                                    originRect = physOrigin;
+                                    currentVisible = cropRect.HasValue
+                                        ? SliceBgraFrame(fullNow.Value.Frame, cropRect.Value)
+                                        : fullNow.Value.Frame;
+                                    captureMethod = "wgc";
+                                }
+                            }
+                        }
+                        else
+                        {
+                            // Window resized while polling: invalidate layout cache and capture full frame below.
+                            hasCachedWgcLayout = false;
+                        }
+                    }
+                }
+
+                if (!handledViaPartialReadback && currentVisible == null)
+                {
+                    var wgcFrame = await _wgc.TryCaptureWindowBgraAsync(
+                        hwnd, region: null, afterSerial: effectiveAfter, timeoutMs: waitSlice, ct: ct).ConfigureAwait(false);
+                    if (wgcFrame != null)
+                    {
+                        if (lastSessionId != 0 && wgcFrame.Value.SessionId != lastSessionId)
+                            lastSerial = 0;
+                        lastSessionId = wgcFrame.Value.SessionId;
+                        lastSerial = wgcFrame.Value.Serial;
+
+                        var (cropRect, physOrigin) = ComputeWgcCropAndPhysicalOrigin(
+                            new Size(wgcFrame.Value.Frame.Width, wgcFrame.Value.Frame.Height),
+                            winRect,
+                            extRect);
+                        originRect = physOrigin;
+                        currentVisible = cropRect.HasValue
+                            ? SliceBgraFrame(wgcFrame.Value.Frame, cropRect.Value)
+                            : wgcFrame.Value.Frame;
+                        captureMethod = "wgc";
+
+                        hasCachedWgcLayout = true;
+                        cachedWgcFullW = wgcFrame.Value.FullWidth;
+                        cachedWgcFullH = wgcFrame.Value.FullHeight;
+                        cachedWgcOffsetX = cropRect?.X ?? 0;
+                        cachedWgcOffsetY = cropRect?.Y ?? 0;
+                        cachedWgcVisibleW = currentVisible.Width;
+                        cachedWgcVisibleH = currentVisible.Height;
+                    }
+                }
+            }
+
+            if (!handledViaPartialReadback && currentVisible == null && lastSerial == 0)
+            {
+                var raw = await CaptureRawWindowBitmapAsync(
+                    hwnd, preferWgc: false, isOccluded: null, screenCurtainActive: curtain != null,
+                    allowOccludedScreenFallback: false, ct: ct).ConfigureAwait(false);
+                if (raw.Bitmap != null)
+                {
+                    using (raw.Bitmap)
+                    {
+                        currentVisible = BgraFrame.FromBitmap(raw.Bitmap);
+                    }
+                    captureMethod = raw.Method;
+                    originRect = raw.OriginRect;
+                    occludedFallback = raw.OccludedFallback;
+                    warnings.AddRange(raw.Warnings);
+                }
+            }
+
+            if (currentVisible != null)
+            {
+                bool resized = currentVisible.Width != baseline.Width || currentVisible.Height != baseline.Height;
+                bool changed;
+                PixelRect changedRect;
+                if (resized)
+                {
+                    changed = true;
+                    changedRect = new PixelRect(0, 0, currentVisible.Width, currentVisible.Height);
+                }
+                else
+                {
+                    changed = PixelDiff.ComputeChangedBounds(baseline, currentVisible, searchRegion, out changedRect);
+                }
+
+                if (changed)
+                {
+                    using var rawCropBmp = currentVisible.ToBitmap(changedRect);
+                    Bitmap emitBmp = rawCropBmp;
+                    bool ownsEmit = false;
+                    try
+                    {
+                        if (maxWidth > 0 && rawCropBmp.Width > maxWidth)
+                        {
+                            int newW = maxWidth;
+                            int newH = Math.Max(1, (int)Math.Round(rawCropBmp.Height * (newW / (double)rawCropBmp.Width)));
+                            emitBmp = ResizeBitmap(rawCropBmp, newW, newH);
+                            ownsEmit = true;
+                        }
+
+                        double fullScaleX = (originRect.Width > 0 ? originRect.Width : currentVisible.Width) / (double)currentVisible.Width;
+                        double fullScaleY = (originRect.Height > 0 ? originRect.Height : currentVisible.Height) / (double)currentVisible.Height;
+
+                        int cropOriginX = originRect.Left + (int)Math.Round(changedRect.X * fullScaleX);
+                        int cropOriginY = originRect.Top + (int)Math.Round(changedRect.Y * fullScaleY);
+                        int cropPhysW = Math.Max(1, (int)Math.Round(changedRect.Width * fullScaleX));
+                        int cropPhysH = Math.Max(1, (int)Math.Round(changedRect.Height * fullScaleY));
+
+                        var (info, cached) = SaveAndRegister(
+                            emitBmp,
+                            state,
+                            win.Id,
+                            cropOriginX,
+                            cropOriginY,
+                            cropPhysW,
+                            cropPhysH,
+                            extRect.Width,
+                            extRect.Height,
+                            zIndex: 0,
+                            captureMethod: resized ? $"{captureMethod}_resized" : $"{captureMethod}_diff",
+                            isPopup: false,
+                            resolvedOutputPath: null,
+                            resolvedFormat: resolvedFormat,
+                            quality: quality,
+                            preserveLosslessForOcr: false,
+                            precomputedLosslessPngBytes: null,
+                            occludedFallback: occludedFallback,
+                            screenCurtainActive: curtain != null,
+                            warnings: warnings,
+                            windowOriginX: extRect.Left,
+                            windowOriginY: extRect.Top,
+                            baselineFrame: currentVisible);
+
+                        state.RegisterScreenshot(cached);
+
+                        return new WaitForChangeResult
+                        {
+                            Status = "ok",
+                            Changed = true,
+                            Resized = resized,
+                            ElapsedMs = sw.ElapsedMilliseconds,
+                            Window = _windowManager.GetWindow(win.Id),
+                            ChangedRegion = new ElementBoundsDto
+                            {
+                                X = changedRect.X,
+                                Y = changedRect.Y,
+                                Width = changedRect.Width,
+                                Height = changedRect.Height
+                            },
+                            Screenshot = info,
+                            ScreenCurtain = curtain,
+                            Warnings = warnings.Count > 0 ? warnings : null
+                        };
+                    }
+                    finally
+                    {
+                        if (ownsEmit) emitBmp.Dispose();
+                    }
+                }
+            }
+
+            if (clampedTimeout == 0 || sw.ElapsedMilliseconds >= clampedTimeout)
+            {
+                if (throwOnTimeout)
+                {
+                    throw new ComputerUseException(
+                        ComputerUseErrorCodes.Timeout,
+                        "wait_for_change",
+                        "none",
+                        $"No visual change detected in window {win.Id} within {clampedTimeout}ms.");
+                }
+
+                return new WaitForChangeResult
+                {
+                    Status = "timeout",
+                    Changed = false,
+                    Resized = false,
+                    ElapsedMs = sw.ElapsedMilliseconds,
+                    Window = win,
+                    ScreenCurtain = curtain
+                };
+            }
+
+            // If WGC wasn't used (PrintWindow fallback), pace polling cleanly.
+            if (!useWgc || lastSerial == 0)
+            {
+                int delayMs = Math.Min(60, Math.Max(10, clampedTimeout - (int)sw.ElapsedMilliseconds));
+                await Task.Delay(delayMs, ct).ConfigureAwait(false);
+            }
+        }
+    }
+
     private (ScreenshotInfo Info, CachedScreenshot Cached) SaveAndRegister(
         Bitmap bmp,
         SessionState state,
@@ -1730,7 +2377,8 @@ public sealed class ScreenCapture : IDisposable
         bool screenCurtainActive,
         List<string>? warnings,
         int? windowOriginX = null,
-        int? windowOriginY = null)
+        int? windowOriginY = null,
+        BgraFrame? baselineFrame = null)
     {
         double scaleX = physW / (double)bmp.Width;
         double scaleY = physH / (double)bmp.Height;
@@ -1800,7 +2448,9 @@ public sealed class ScreenCapture : IDisposable
             ImageHeight = bmp.Height,
             ScaleX = scaleX,
             ScaleY = scaleY,
-            CapturedAtUtc = DateTime.UtcNow
+            CapturedAtUtc = DateTime.UtcNow,
+            CaptureMethod = captureMethod,
+            BaselineFrame = baselineFrame
         };
 
         var info = new ScreenshotInfo

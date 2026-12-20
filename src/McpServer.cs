@@ -15,6 +15,7 @@ public sealed class McpServer : IDisposable
 
     private readonly ComputerUseService _svc;
     private readonly JsReplHost _repl;
+    private readonly EmergencyStopMonitor _emergencyStop;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly SemaphoreSlim _toolLock = new(1, 1);
     private readonly object _activeReqLock = new();
@@ -22,6 +23,7 @@ public sealed class McpServer : IDisposable
     private readonly object _inflightLock = new();
     private readonly HashSet<Task> _inflightTasks = new();
     private volatile bool _stdoutBroken;
+    private volatile string? _emergencyStopReason;
     private int _disposed;
 
     private const string LatestSupportedProtocolVersion = "2025-06-18";
@@ -79,6 +81,23 @@ public sealed class McpServer : IDisposable
         "computer_get_window"
     };
 
+    private static readonly HashSet<string> EmergencyStopTools = new(StringComparer.Ordinal)
+    {
+        "computer_launch_app",
+        "computer_activate_window",
+        "computer_click",
+        "computer_set_value",
+        "computer_type",
+        "computer_press_key",
+        "computer_hold_key",
+        "computer_mouse_relative",
+        "computer_scroll",
+        "computer_drag",
+        "computer_secondary_action",
+        "computer_sequence",
+        "computer_js"
+    };
+
     private sealed class UnknownToolException : Exception
     {
         public UnknownToolException(string toolName) : base($"Unknown tool: {toolName}") { }
@@ -88,6 +107,14 @@ public sealed class McpServer : IDisposable
     {
         _svc = svc;
         _repl = new JsReplHost(svc);
+        _emergencyStop = new EmergencyStopMonitor(OnPhysicalEmergencyStop);
+    }
+
+    private void OnPhysicalEmergencyStop(string keyName)
+    {
+        _emergencyStopReason = $"Request cancelled by user physical emergency stop key ({keyName}).";
+        CancelAllActiveRequests();
+        try { _svc.Input.ReleaseAllHeldInputs(releaseCommonModifiers: true); } catch { }
     }
 
     internal static JsonArray BuildToolList()
@@ -172,7 +199,8 @@ public sealed class McpServer : IDisposable
                 "include_ocr": { "type": "boolean", "default": false, "description": "Run built-in Windows OCR on lossless pixels." },
                 "ocr_lang": { "type": "string", "description": "BCP-47 OCR tag (e.g. 'ko-KR', 'en-US')." },
                 "annotate": { "type": "boolean", "default": false, "description": "Overlay [idx] badges on screenshot." },
-                "include_popups": { "type": "boolean", "default": true, "description": "Also capture owned popups/menus." },
+                "include_popups": { "type": "boolean", "default": true, "description": "Capture owned popups." },
+                "region": { "type": "object", "properties": { "x": { "type": "integer" }, "y": { "type": "integer" }, "width": { "type": "integer" }, "height": { "type": "integer" } }, "description": "Optional crop rect." },
                 "prefer_wgc": { "type": "boolean", "default": true },
                 "max_elements": { "type": "integer", "default": 150 },
                 "max_width": { "type": "integer", "default": 1280 },
@@ -205,14 +233,15 @@ public sealed class McpServer : IDisposable
           },
           {
             "name": "computer_click",
-            "description": "Click a UIA element_index (requires window_id; tries UIA Invoke/Toggle/Select/Expand first without focus steal) or (x,y) via screenshot_id.",
+            "description": "Click UIA element_index/target (needs window_id; UIA-first) or (x,y) via screenshot_id.",
             "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true },
             "inputSchema": {
               "type": "object",
               "properties": {
-                "window_id": { "type": "integer", "description": "Required with element_index." },
-                "element_index": { "type": "integer", "description": "UIA [N] index from computer_get_window_state." },
-                "screenshot_id": { "type": "string", "description": "Image id from screenshots[].id or screenshot.id." },
+                "window_id": { "type": "integer", "description": "Required with element_index or target." },
+                "element_index": { "type": "integer" },
+                "target": { "type": "object", "properties": { "name": { "type": "string" }, "role": { "type": "string" }, "automationId": { "type": "string" } } },
+                "screenshot_id": { "type": "string" },
                 "x": { "type": "number" },
                 "y": { "type": "number" },
                 "button": { "type": "string", "enum": ["left", "right", "middle"], "default": "left" },
@@ -226,20 +255,21 @@ public sealed class McpServer : IDisposable
           },
           {
             "name": "computer_set_value",
-            "description": "Set text of an indexed UIA element via UIA ValuePattern first (clipboard-free), with direct Unicode fallback; pass sensitive=true for passwords/tokens.",
+            "description": "Set text via UIA ValuePattern first (element_index or target) with Unicode fallback; sensitive=true forbids clipboard.",
             "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true },
             "inputSchema": {
               "type": "object",
               "properties": {
                 "window_id": { "type": "integer" },
                 "element_index": { "type": "integer" },
+                "target": { "type": "object", "properties": { "name": { "type": "string" }, "role": { "type": "string" }, "automationId": { "type": "string" } } },
                 "value": { "type": "string" },
-                "sensitive": { "type": "boolean", "default": false, "description": "Forbid clipboard for passwords/tokens/OTPs." },
+                "sensitive": { "type": "boolean", "default": false },
                 "restore_focus": { "type": "boolean", "default": false },
                 "refresh": { "type": "string", "enum": ["none", "text", "screenshot", "both"], "default": "none" },
                 "settle_ms": { "type": "integer", "default": 180 }
               },
-              "required": ["window_id", "element_index", "value"]
+              "required": ["window_id", "value"]
             }
           },
           {
@@ -362,18 +392,19 @@ public sealed class McpServer : IDisposable
           },
           {
             "name": "computer_secondary_action",
-            "description": "Invoke a UIA pattern on an indexed element: Invoke, Expand, Collapse, Toggle, Select, AddToSelection, RemoveFromSelection, Scroll Up/Down/Left/Right, ScrollIntoView, Focus, Raise, ContextMenu, Increment, Decrement.",
+            "description": "Invoke UIA pattern (element_index/target): Invoke, Expand, Collapse, Toggle, Select, AddToSelection, RemoveFromSelection, Scroll Up/Down/Left/Right, ScrollIntoView, Focus, Raise, ContextMenu, Increment, Decrement.",
             "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true },
             "inputSchema": {
               "type": "object",
               "properties": {
                 "window_id": { "type": "integer" },
                 "element_index": { "type": "integer" },
+                "target": { "type": "object", "properties": { "name": { "type": "string" }, "role": { "type": "string" }, "automationId": { "type": "string" } } },
                 "action": { "type": "string" },
                 "refresh": { "type": "string", "enum": ["none", "text", "screenshot", "both"], "default": "none" },
                 "settle_ms": { "type": "integer", "default": 180 }
               },
-              "required": ["window_id", "element_index", "action"]
+              "required": ["window_id", "action"]
             }
           },
           {
@@ -402,6 +433,7 @@ public sealed class McpServer : IDisposable
                       "x": { "type": "number" },
                       "y": { "type": "number" },
                       "element_index": { "type": "integer" },
+                      "target": { "type": "object" },
                       "screenshot_id": { "type": "string" },
                       "dx": { "type": "integer" },
                       "dy": { "type": "integer" },
@@ -442,13 +474,13 @@ public sealed class McpServer : IDisposable
           },
           {
             "name": "computer_js",
-            "description": "Run async JS in a persistent Node.js REPL with globalThis.sky, write(), emitImage(), sleep(). sky.* captures default to emit: false (pass emit: true or call emitImage()). Output/value capped at 16k/12k chars.",
+            "description": "Run async JS in persistent Node.js REPL with sky (incl. read_pixels, wait_for_pixels, wait_for, wait_for_change), write(), emitImage(), sleep(). Captures default emit: false.",
             "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true },
             "inputSchema": {
               "type": "object",
               "properties": {
-                "code": { "type": "string", "description": "Async JS cell (top-level await). Store state on globalThis." },
-                "timeout_ms": { "type": "integer", "default": 30000, "description": "Timeout in ms (1000-120000)." }
+                "code": { "type": "string", "description": "Async JS cell (top-level await)." },
+                "timeout_ms": { "type": "integer", "default": 30000 }
               },
               "required": ["code"]
             }
@@ -481,13 +513,25 @@ public sealed class McpServer : IDisposable
           },
           {
             "name": "computer_wait",
-            "description": "Wait for ms or poll until a window matching wait_for_window_title appears.",
+            "description": "Wait ms, window title, UIA target (visible|enabled|gone), or pixel diff (after_screenshot_id -> changed crop).",
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "inputSchema": {
               "type": "object",
               "properties": {
                 "ms": { "type": "integer", "default": 500 },
                 "wait_for_window_title": { "type": "string" },
+                "window_id": { "type": "integer" },
+                "target": { "type": "object", "properties": { "name": { "type": "string" }, "role": { "type": "string" }, "automationId": { "type": "string" } } },
+                "state": { "type": "string", "enum": ["visible", "enabled", "gone"], "default": "visible" },
+                "after_screenshot_id": { "type": "string" },
+                "region": { "type": ["string", "object"] },
+                "x": { "type": "number" },
+                "y": { "type": "number" },
+                "width": { "type": "number" },
+                "height": { "type": "number" },
+                "prefer_wgc": { "type": "boolean", "default": true },
+                "format": { "type": "string", "enum": ["png", "jpeg"], "default": "jpeg" },
+                "quality": { "type": "integer", "default": 85 },
                 "timeout_ms": { "type": "integer", "default": 5000 }
               }
             }
@@ -743,6 +787,10 @@ public sealed class McpServer : IDisposable
                         {
                             await _toolLock.WaitAsync(cts.Token).ConfigureAwait(false);
                             lockHeld = true;
+                            _emergencyStopReason = null;
+                            using var emergencyScope = EmergencyStopTools.Contains(toolName)
+                                ? _emergencyStop.EnterActiveScope()
+                                : null;
                             (content, isError) = await DispatchToolAsync(toolName, toolArgs, cts.Token).ConfigureAwait(false);
                         }
 
@@ -764,7 +812,15 @@ public sealed class McpServer : IDisposable
                     {
                         if (hasId)
                         {
-                            var cancelText = JsonSerializer.Serialize(new { status = "cancelled", message = "Request cancelled." }, JsonOpts);
+                            string cancelMsg = _emergencyStopReason ?? "Request cancelled.";
+                            var cancelText = JsonSerializer.Serialize(new
+                            {
+                                status = "cancelled",
+                                code = ComputerUseErrorCodes.Interrupted,
+                                operation = toolName,
+                                outcome = "unknown",
+                                message = cancelMsg
+                            }, JsonOpts);
                             await WriteResponseAsync(id, new JsonObject
                             {
                                 ["content"] = new JsonArray
@@ -779,9 +835,13 @@ public sealed class McpServer : IDisposable
                     {
                         if (hasId)
                         {
+                            var errInfo = ComputerUseErrorClassifier.Classify(seqEx, toolName);
                             var errText = JsonSerializer.Serialize(new
                             {
                                 status = "error",
+                                code = errInfo.Code,
+                                operation = errInfo.Operation,
+                                outcome = errInfo.Outcome,
                                 message = seqEx.Message,
                                 stepsExecuted = seqEx.StepsExecuted,
                                 failedStepIndex = seqEx.FailedStepIndex
@@ -800,7 +860,15 @@ public sealed class McpServer : IDisposable
                     {
                         if (hasId)
                         {
-                            var errText = JsonSerializer.Serialize(new { status = "error", message = ex.Message }, JsonOpts);
+                            var errInfo = ComputerUseErrorClassifier.Classify(ex, toolName);
+                            var errText = JsonSerializer.Serialize(new
+                            {
+                                status = "error",
+                                code = errInfo.Code,
+                                operation = errInfo.Operation,
+                                outcome = errInfo.Outcome,
+                                message = ex.Message
+                            }, JsonOpts);
                             await WriteResponseAsync(id, new JsonObject
                             {
                                 ["content"] = new JsonArray
@@ -939,13 +1007,30 @@ public sealed class McpServer : IDisposable
                 int waitMs = GetInt(args, "wait_ms", 3000);
                 var (launched, method, wins) = await _svc.Windows.LaunchAppAsync(app, arguments, waitMs, ct).ConfigureAwait(false);
                 isError = !launched;
-                AddText(content, new
+                if (launched)
                 {
-                    status = launched ? "ok" : "error",
-                    launched,
-                    launchMethod = method,
-                    windows = wins
-                });
+                    AddText(content, new
+                    {
+                        status = "ok",
+                        launched = true,
+                        launchMethod = method,
+                        windows = wins
+                    });
+                }
+                else
+                {
+                    AddText(content, new
+                    {
+                        status = "error",
+                        code = ComputerUseErrorCodes.NativeError,
+                        operation = "computer_launch_app",
+                        outcome = "none",
+                        message = $"Failed to launch app '{app}' via {method}.",
+                        launched = false,
+                        launchMethod = method,
+                        windows = wins
+                    });
+                }
                 break;
             }
 
@@ -992,11 +1077,12 @@ public sealed class McpServer : IDisposable
                 int maxW = GetInt(args, "max_width", ScreenCapture.DefaultWindowMaxWidth);
                 string? format = GetString(args, "format");
                 int quality = GetInt(args, "quality", 85);
+                PixelRect? cropRegion = GetPixelRect(args, "region");
 
                 var state = await _svc.GetWindowStateAsync(
                     winId, incShot, incText, incOcr, annotate, maxEl, maxW,
                     includePopups: incPopups, preferWgc: preferWgc, format: format, quality: quality,
-                    ct: ct, ocrLanguage: ocrLang, includeBounds: incBounds).ConfigureAwait(false);
+                    ct: ct, ocrLanguage: ocrLang, includeBounds: incBounds, cropRegion: cropRegion).ConfigureAwait(false);
                 AddText(content, state);
                 AppendScreenshotImages(content, state.Screenshots);
                 break;
@@ -1030,6 +1116,7 @@ public sealed class McpServer : IDisposable
             {
                 long? winId = GetNullableLong(args, "window_id");
                 int? elIdx = GetNullableInt(args, "element_index");
+                var target = GetTargetSelector(args, "target");
                 double? x = GetNullableDouble(args, "x");
                 double? y = GetNullableDouble(args, "y");
                 string? ssId = GetString(args, "screenshot_id");
@@ -1042,7 +1129,7 @@ public sealed class McpServer : IDisposable
 
                 var res = await _svc.ClickAsync(
                     winId, elIdx, x, y, ssId, button, clicks, mods, refresh, settleMs, ct,
-                    restoreFocus: restoreFocus).ConfigureAwait(false);
+                    restoreFocus: restoreFocus, target: target).ConfigureAwait(false);
                 AddText(content, res);
                 if (res.RefreshedState != null)
                     AppendScreenshotImages(content, res.RefreshedState.Screenshots);
@@ -1052,7 +1139,8 @@ public sealed class McpServer : IDisposable
             case "computer_set_value":
             {
                 long winId = GetRequiredLong(args, "window_id");
-                int elIdx = GetRequiredInt(args, "element_index");
+                int? elIdx = GetNullableInt(args, "element_index");
+                var target = GetTargetSelector(args, "target");
                 string val = GetRequiredString(args, "value");
                 bool sensitive = GetBool(args, "sensitive", false);
                 bool restoreFocus = GetBool(args, "restore_focus", false);
@@ -1061,7 +1149,7 @@ public sealed class McpServer : IDisposable
 
                 var res = await _svc.SetValueAsync(
                     winId, elIdx, val, refresh, settleMs, ct,
-                    sensitive: sensitive, restoreFocus: restoreFocus).ConfigureAwait(false);
+                    sensitive: sensitive, restoreFocus: restoreFocus, target: target).ConfigureAwait(false);
                 AddText(content, res);
                 if (res.RefreshedState != null)
                     AppendScreenshotImages(content, res.RefreshedState.Screenshots);
@@ -1189,12 +1277,13 @@ public sealed class McpServer : IDisposable
             case "computer_secondary_action":
             {
                 long winId = GetRequiredLong(args, "window_id");
-                int elIdx = GetRequiredInt(args, "element_index");
+                int? elIdx = GetNullableInt(args, "element_index");
+                var target = GetTargetSelector(args, "target");
                 string action = GetRequiredString(args, "action");
                 string refresh = GetString(args, "refresh") ?? "none";
                 int settleMs = GetInt(args, "settle_ms", 180);
 
-                var res = await _svc.PerformSecondaryActionAsync(winId, elIdx, action, refresh, settleMs, ct).ConfigureAwait(false);
+                var res = await _svc.PerformSecondaryActionAsync(winId, elIdx, action, refresh, settleMs, ct, target: target).ConfigureAwait(false);
                 AddText(content, res);
                 if (res.RefreshedState != null)
                     AppendScreenshotImages(content, res.RefreshedState.Screenshots);
@@ -1214,20 +1303,6 @@ public sealed class McpServer : IDisposable
                 AddText(content, res);
                 if (res.RefreshedState != null)
                     AppendScreenshotImages(content, res.RefreshedState.Screenshots);
-                break;
-            }
-
-            case "computer_release_all_inputs":
-            {
-                bool releaseCommonModifiers = GetBool(args, "release_common_modifiers", false);
-                var (keysReleased, mouseReleased) = _svc.Input.ReleaseAllHeldInputs(releaseCommonModifiers);
-                AddText(content, new
-                {
-                    status = "ok",
-                    keysReleased,
-                    mouseButtonsReleased = mouseReleased,
-                    releasedCommonModifiers = releaseCommonModifiers
-                });
                 break;
             }
 
@@ -1268,14 +1343,34 @@ public sealed class McpServer : IDisposable
                 if (!evalRes.Ok)
                 {
                     isError = true;
-                    AddText(content, new
+                    if (evalRes.Cancelled)
                     {
-                        status = "error",
-                        output = string.IsNullOrEmpty(evalRes.Output) ? null : evalRes.Output,
-                        message = evalRes.Error ?? "JS execution failed",
-                        emittedImages = 0,
-                        warnings = allWarnings.Count > 0 ? allWarnings : null
-                    });
+                        AddText(content, new
+                        {
+                            status = "cancelled",
+                            code = ComputerUseErrorCodes.Interrupted,
+                            operation = "computer_js",
+                            outcome = "unknown",
+                            output = string.IsNullOrEmpty(evalRes.Output) ? null : evalRes.Output,
+                            message = _emergencyStopReason ?? evalRes.Error ?? "JS execution cancelled.",
+                            emittedImages = 0,
+                            warnings = allWarnings.Count > 0 ? allWarnings : null
+                        });
+                    }
+                    else
+                    {
+                        AddText(content, new
+                        {
+                            status = "error",
+                            code = evalRes.ErrorCode ?? ComputerUseErrorCodes.JsError,
+                            operation = evalRes.ErrorOperation ?? "computer_js",
+                            outcome = evalRes.ErrorOutcome ?? "unknown",
+                            output = string.IsNullOrEmpty(evalRes.Output) ? null : evalRes.Output,
+                            message = evalRes.Error ?? "JS execution failed",
+                            emittedImages = 0,
+                            warnings = allWarnings.Count > 0 ? allWarnings : null
+                        });
+                    }
                 }
                 else
                 {
@@ -1326,11 +1421,71 @@ public sealed class McpServer : IDisposable
 
             case "computer_wait":
             {
-                int ms = GetInt(args, "ms", 500);
-                string? title = GetString(args, "wait_for_window_title");
+                long? winId = GetNullableLong(args, "window_id");
+                string? afterId = GetString(args, "after_screenshot_id") ?? GetString(args, "after_id");
+                var target = GetTargetSelector(args, "target");
                 int timeoutMs = GetInt(args, "timeout_ms", 5000);
-                var res = await _svc.WaitForAsync(ms, title, timeoutMs, ct).ConfigureAwait(false);
-                AddText(content, res);
+
+                if (!string.IsNullOrWhiteSpace(afterId) && target != null)
+                {
+                    throw new ComputerUseException(
+                        ComputerUseErrorCodes.InvalidArgument,
+                        "computer_wait",
+                        "none",
+                        "Provide either after_screenshot_id OR target for computer_wait, not both.");
+                }
+
+                if (!string.IsNullOrWhiteSpace(afterId))
+                {
+                    string? region = null;
+                    double? x = GetNullableDouble(args, "x");
+                    double? y = GetNullableDouble(args, "y");
+                    double? w = GetNullableDouble(args, "width");
+                    double? h = GetNullableDouble(args, "height");
+                    if (args.TryGetPropertyValue("region", out var regNode) && regNode != null)
+                    {
+                        if (regNode is JsonValue rv && rv.TryGetValue<string>(out var rStr))
+                        {
+                            region = rStr;
+                        }
+                        else if (regNode is JsonObject ro)
+                        {
+                            x = GetRequiredDouble(ro, "x");
+                            y = GetRequiredDouble(ro, "y");
+                            w = GetRequiredDouble(ro, "width");
+                            h = GetRequiredDouble(ro, "height");
+                        }
+                        else
+                        {
+                            throw new ArgumentException("Parameter 'region' must be a preset string or {x, y, width, height} object.");
+                        }
+                    }
+
+                    string? format = GetString(args, "format");
+                    int quality = GetInt(args, "quality", 85);
+                    bool preferWgc = GetBool(args, "prefer_wgc", true);
+
+                    var changeRes = await _svc.WaitForChangeAsync(
+                        winId, afterId, region, x, y, w, h, timeoutMs, preferWgc, format, quality,
+                        throwOnTimeout: false, ct: ct).ConfigureAwait(false);
+                    AddText(content, changeRes);
+                    if (changeRes.Screenshot != null)
+                        AppendScreenshotImages(content, new List<ScreenshotInfo> { changeRes.Screenshot });
+                }
+                else if (target != null)
+                {
+                    string state = GetString(args, "state") ?? "visible";
+                    var elRes = await _svc.WaitForElementAsync(
+                        winId, target, state, timeoutMs, throwOnTimeout: false, ct: ct).ConfigureAwait(false);
+                    AddText(content, elRes);
+                }
+                else
+                {
+                    int ms = GetInt(args, "ms", 500);
+                    string? title = GetString(args, "wait_for_window_title");
+                    var res = await _svc.WaitForAsync(ms, title, timeoutMs, ct).ConfigureAwait(false);
+                    AddText(content, res);
+                }
                 break;
             }
 
@@ -1536,6 +1691,44 @@ public sealed class McpServer : IDisposable
         throw new ArgumentException($"Parameter '{key}' must be a finite number.");
     }
 
+    private static UiaTargetSelector? GetTargetSelector(JsonObject obj, string key)
+    {
+        if (!obj.TryGetPropertyValue(key, out var node) || node == null) return null;
+        if (node is not JsonObject to)
+            throw new ArgumentException($"Parameter '{key}' must be an object with name, role, or automationId.");
+
+        string? name = GetString(to, "name");
+        string? role = GetString(to, "role");
+        string? autoId = GetString(to, "automationId") ?? GetString(to, "automation_id");
+
+        if (name != null && name.Length == 0)
+            throw new ArgumentException("target.name must not be empty.");
+        if (role != null && string.IsNullOrWhiteSpace(role))
+            throw new ArgumentException("target.role must not be empty.");
+        if (autoId != null && autoId.Length == 0)
+            throw new ArgumentException("target.automationId must not be empty.");
+
+        var selector = new UiaTargetSelector { Name = name, Role = role, AutomationId = autoId };
+        if (!selector.HasAnyCriterion)
+            throw new ArgumentException("target must specify at least one of name, role, or automationId.");
+        return selector;
+    }
+
+    private static PixelRect? GetPixelRect(JsonObject obj, string key)
+    {
+        if (!obj.TryGetPropertyValue(key, out var node) || node == null) return null;
+        if (node is not JsonObject ro)
+            throw new ArgumentException($"Parameter '{key}' must be an object {{x, y, width, height}}.");
+
+        int x = GetRequiredInt(ro, "x");
+        int y = GetRequiredInt(ro, "y");
+        int w = GetRequiredInt(ro, "width");
+        int h = GetRequiredInt(ro, "height");
+        if (x < 0 || y < 0 || w <= 0 || h <= 0)
+            throw new ArgumentException($"Parameter '{key}' requires x >= 0, y >= 0, width > 0, and height > 0.");
+        return new PixelRect(x, y, w, h);
+    }
+
     private static List<string>? GetStringList(JsonObject obj, string key)
     {
         if (!obj.TryGetPropertyValue(key, out var node) || node == null) return null;
@@ -1646,6 +1839,7 @@ public sealed class McpServer : IDisposable
             return;
 
         CancelAllActiveRequests();
+        _emergencyStop.Dispose();
         try { _svc.Input.ReleaseAllHeldInputs(releaseCommonModifiers: false); } catch { }
         _repl.Dispose();
         _toolLock.Dispose();

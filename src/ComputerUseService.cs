@@ -305,6 +305,74 @@ public sealed class ComputerUseService : IDisposable
         }
     }
 
+    private void NotifyWgcInput(long? windowId)
+    {
+        IntPtr hwnd = windowId.HasValue && windowId.Value != 0
+            ? new IntPtr(windowId.Value)
+            : GetForegroundWindow();
+        if (hwnd != IntPtr.Zero)
+            Capture.NotifyWindowInput(hwnd);
+    }
+
+    private async Task<(CachedElement Element, Action Release)> ResolveSingleTargetElementAsync(
+        WindowInfo win,
+        UiaTargetSelector target,
+        string operation,
+        CancellationToken ct)
+    {
+        if (target == null || !target.HasAnyCriterion)
+        {
+            throw new ComputerUseException(
+                ComputerUseErrorCodes.InvalidArgument,
+                operation,
+                "none",
+                "target selector requires at least one non-empty field: name, role, or automationId.");
+        }
+
+        var (matches, truncated) = await Task.Run(
+            () => Uia.FindElementsByTarget(win, target, visibleOnly: true, ct: ct),
+            ct).ConfigureAwait(false);
+
+        if (matches.Count == 1)
+        {
+            var single = matches[0].Element;
+            return (single, () => UiaEngine.ReleaseElements(new[] { single }));
+        }
+
+        try
+        {
+            if (matches.Count == 0)
+            {
+                if (truncated)
+                {
+                    throw new ComputerUseException(
+                        ComputerUseErrorCodes.NotReady,
+                        operation,
+                        "none",
+                        $"UIA search for target {target.Describe()} in window {win.Id} was truncated before finding a match.");
+                }
+                throw new ComputerUseException(
+                    ComputerUseErrorCodes.NotFound,
+                    operation,
+                    "none",
+                    $"No visible element matched target {target.Describe()} in window {win.Id} ('{win.Title}').");
+            }
+
+            string sample = string.Join(", ", matches.Take(3).Select(m =>
+                $"{m.Element.ControlType} \"{m.Element.Name}\"" +
+                (string.IsNullOrEmpty(m.Element.AutomationId) ? "" : $" #{m.Element.AutomationId}")));
+            throw new ComputerUseException(
+                ComputerUseErrorCodes.Ambiguous,
+                operation,
+                "none",
+                $"Target {target.Describe()} matched {matches.Count} visible elements in window {win.Id} ({sample}). Refine target or use element_index.");
+        }
+        finally
+        {
+            UiaEngine.ReleaseElements(matches.Select(m => m.Element));
+        }
+    }
+
     public async Task<WindowStateResult> GetWindowStateAsync(
         long? windowId = null,
         bool includeScreenshot = true,
@@ -319,7 +387,8 @@ public sealed class ComputerUseService : IDisposable
         int quality = 85,
         CancellationToken ct = default,
         string? ocrLanguage = null,
-        bool includeBounds = false)
+        bool includeBounds = false,
+        PixelRect? cropRegion = null)
     {
         ct.ThrowIfCancellationRequested();
         State.PruneClosedWindows();
@@ -400,7 +469,8 @@ public sealed class ComputerUseService : IDisposable
                         win, State, maxWidth: maxWidth, zIndex: 0, isPopup: false,
                         annotateElements: annotateList, outputPath: null, preferWgc: preferWgc,
                         format: format, quality: quality, preserveLosslessForOcr: includeOcr,
-                        ct: ct, screenCurtainActive: curtain != null, allowOccludedScreenFallback: false).ConfigureAwait(false);
+                        ct: ct, screenCurtainActive: curtain != null, allowOccludedScreenFallback: false,
+                        cropRegion: cropRegion).ConfigureAwait(false);
 
                     if (mainShot != null && mainCached != null)
                     {
@@ -548,6 +618,225 @@ public sealed class ComputerUseService : IDisposable
         return result;
     }
 
+    public async Task<ReadPixelsResult> ReadPixelsAsync(
+        long? windowId,
+        IReadOnlyList<PixelPoint> points,
+        string? screenshotId = null,
+        long afterSerial = 0,
+        int waitMs = 0,
+        bool preferWgc = true,
+        CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        var win = windowId.HasValue
+            ? Windows.GetWindow(windowId.Value)
+            : Windows.GetForegroundWindowInfo();
+
+        return await Capture.ReadWindowPixelsAsync(
+            win, State, points, screenshotId, afterSerial, waitMs, preferWgc, ct).ConfigureAwait(false);
+    }
+
+    public async Task<WaitForChangeResult> WaitForChangeAsync(
+        long? windowId,
+        string afterScreenshotId,
+        string? region = null,
+        double? x = null,
+        double? y = null,
+        double? width = null,
+        double? height = null,
+        int timeoutMs = 5000,
+        bool preferWgc = true,
+        string? format = null,
+        int quality = 85,
+        bool throwOnTimeout = false,
+        CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        WindowInfo win;
+        if (windowId.HasValue && windowId.Value != 0)
+        {
+            win = Windows.GetWindow(windowId.Value);
+        }
+        else if (!string.IsNullOrWhiteSpace(afterScreenshotId) &&
+                 State.GetScreenshot(afterScreenshotId) is { WindowId: > 0 } cached)
+        {
+            win = Windows.GetWindow(cached.WindowId);
+        }
+        else
+        {
+            win = Windows.GetForegroundWindowInfo();
+        }
+
+        return await Capture.WaitForWindowChangeAsync(
+            win, State, afterScreenshotId, region, x, y, width, height,
+            timeoutMs, preferWgc, format, quality, throwOnTimeout, ct).ConfigureAwait(false);
+    }
+
+    public async Task<WaitForElementResult> WaitForElementAsync(
+        long? windowId,
+        UiaTargetSelector target,
+        string state = "visible",
+        int timeoutMs = 5000,
+        bool throwOnTimeout = false,
+        CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (target == null || !target.HasAnyCriterion)
+        {
+            throw new ComputerUseException(
+                ComputerUseErrorCodes.InvalidArgument,
+                "wait_for",
+                "none",
+                "target selector requires at least one non-empty field: name, role, or automationId.");
+        }
+
+        string normState = (state ?? "visible").Trim().ToLowerInvariant();
+        if (normState is not ("visible" or "enabled" or "gone"))
+        {
+            throw new ComputerUseException(
+                ComputerUseErrorCodes.InvalidArgument,
+                "wait_for",
+                "none",
+                $"Invalid wait_for state '{state}'. Supported values: 'visible', 'enabled', 'gone'.");
+        }
+
+        long resolvedWinId = windowId.HasValue && windowId.Value != 0
+            ? windowId.Value
+            : Windows.GetForegroundWindowInfo().Id;
+
+        int clampedTimeout = Math.Clamp(timeoutMs, 0, 60000);
+        var sw = Stopwatch.StartNew();
+
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            WindowInfo win;
+            try
+            {
+                win = Windows.GetWindow(resolvedWinId);
+            }
+            catch (Exception ex)
+            {
+                throw new ComputerUseException(
+                    ComputerUseErrorCodes.NoWindow,
+                    "wait_for",
+                    "none",
+                    $"Target window {resolvedWinId} is no longer available: {ex.Message}",
+                    ex);
+            }
+
+            if (win.IsMinimized)
+            {
+                throw new ComputerUseException(
+                    ComputerUseErrorCodes.NotReady,
+                    "wait_for",
+                    "none",
+                    $"Window {resolvedWinId} ('{win.Title}') is minimized. Call computer_activate_window first.");
+            }
+
+            var (matches, truncated) = await Task.Run(
+                () => Uia.FindElementsByTarget(win, target, visibleOnly: true, ct: ct),
+                ct).ConfigureAwait(false);
+
+            try
+            {
+                if (normState == "gone")
+                {
+                    if (matches.Count == 0)
+                    {
+                        if (truncated)
+                        {
+                            throw new ComputerUseException(
+                                ComputerUseErrorCodes.NotReady,
+                                "wait_for",
+                                "none",
+                                $"UIA search was truncated while verifying target {target.Describe()} is gone.");
+                        }
+
+                        return new WaitForElementResult
+                        {
+                            Status = "ok",
+                            Matched = true,
+                            State = normState,
+                            ElapsedMs = sw.ElapsedMilliseconds,
+                            Element = null,
+                            Truncated = false
+                        };
+                    }
+                }
+                else
+                {
+                    if (matches.Count > 1)
+                    {
+                        string sample = string.Join(", ", matches.Take(3).Select(m => $"{m.Element.ControlType} \"{m.Element.Name}\""));
+                        throw new ComputerUseException(
+                            ComputerUseErrorCodes.Ambiguous,
+                            "wait_for",
+                            "none",
+                            $"Target {target.Describe()} matched {matches.Count} visible elements ({sample}).");
+                    }
+
+                    if (matches.Count == 0 && truncated)
+                    {
+                        throw new ComputerUseException(
+                            ComputerUseErrorCodes.NotReady,
+                            "wait_for",
+                            "none",
+                            $"UIA search was truncated before locating target {target.Describe()}.");
+                    }
+
+                    if (matches.Count == 1)
+                    {
+                        var (el, val) = matches[0];
+                        if (normState == "visible" || el.IsEnabled)
+                        {
+                            string winCls = WindowManager.GetWindowClassName(new IntPtr(win.Id));
+                            int? cachedIdx = State.TryFindCachedElementIndexByRuntimeId(win.Id, win.Pid, winCls, el.RuntimeId);
+                            return new WaitForElementResult
+                            {
+                                Status = "ok",
+                                Matched = true,
+                                State = normState,
+                                ElapsedMs = sw.ElapsedMilliseconds,
+                                Element = UiaEngine.ToElementSummary(el, val, cachedIdx),
+                                Truncated = truncated
+                            };
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                UiaEngine.ReleaseElements(matches.Select(m => m.Element));
+            }
+
+            if (clampedTimeout == 0 || sw.ElapsedMilliseconds >= clampedTimeout)
+            {
+                if (throwOnTimeout)
+                {
+                    throw new ComputerUseException(
+                        ComputerUseErrorCodes.Timeout,
+                        "wait_for",
+                        "none",
+                        $"Timed out after {clampedTimeout}ms waiting for target {target.Describe()} to become '{normState}'.");
+                }
+
+                return new WaitForElementResult
+                {
+                    Status = "timeout",
+                    Matched = false,
+                    State = normState,
+                    ElapsedMs = sw.ElapsedMilliseconds,
+                    Element = null,
+                    Truncated = truncated
+                };
+            }
+
+            int delayMs = Math.Min(90, Math.Max(15, clampedTimeout - (int)sw.ElapsedMilliseconds));
+            await Task.Delay(delayMs, ct).ConfigureAwait(false);
+        }
+    }
+
     public async Task<ActionResult> ClickAsync(
         long? windowId,
         int? elementIndex,
@@ -560,10 +849,20 @@ public sealed class ComputerUseService : IDisposable
         string refresh = "none",
         int settleMs = 180,
         CancellationToken ct = default,
-        bool restoreFocus = false)
+        bool restoreFocus = false,
+        UiaTargetSelector? target = null)
     {
         ct.ThrowIfCancellationRequested();
         EnsureDesktopUnlocked();
+
+        if (elementIndex.HasValue && target != null)
+        {
+            throw new ComputerUseException(
+                ComputerUseErrorCodes.InvalidArgument,
+                "click",
+                "none",
+                "Provide either element_index OR target, not both.");
+        }
 
         IntPtr priorFg = GetForegroundWindow();
         int screenX, screenY;
@@ -574,75 +873,101 @@ public sealed class ComputerUseService : IDisposable
 
         try
         {
-            if (elementIndex.HasValue)
+            if (elementIndex.HasValue || target != null)
             {
                 if (!effectiveWinId.HasValue || effectiveWinId.Value == 0)
                 {
-                    throw new ArgumentException(
-                        "window_id is required when clicking by element_index to prevent acting on a different window's cached elements. " +
-                        "Pass the window_id returned by computer_get_window_state.");
+                    throw new ComputerUseException(
+                        ComputerUseErrorCodes.InvalidArgument,
+                        "click",
+                        "none",
+                        "window_id is required when clicking by element_index or target to prevent acting on a different window. " +
+                        "Pass the window_id returned by computer_get_window_state or computer_list_windows.");
                 }
 
                 var win = Windows.GetWindow(effectiveWinId.Value);
-                using var lease = State.TryAcquireElement(win.Id, elementIndex.Value, out var acquireErr);
-                if (lease == null)
-                    throw new InvalidOperationException(acquireErr ?? "Element not found.");
+                SessionState.ElementLease? lease = null;
+                Action? targetRelease = null;
+                CachedElement cached;
+                bool isTargetSelector = target != null;
 
-                ValidateObservationWindowMatch(lease.Observation, win);
-
-                var cached = lease.Element;
-                elementDesc = $"[{cached.Index}] {cached.ControlType} \"{cached.Name}\"";
-
-                var curtain = Windows.DetectScreenCurtain(win.Id);
-                bool simpleLeftClick = button.Equals("left", StringComparison.OrdinalIgnoreCase) &&
-                                       clickCount == 1 &&
-                                       (modifiers == null || modifiers.Count == 0);
-
-                // Attempt pure UIA semantic activation FIRST (before ActivateWindow or GetElementClickPoint):
-                // preserves screen reader focus, works for offscreen/0x0 UIA controls, and works privately under Screen Curtain!
-                if (simpleLeftClick && Uia.TryActivateElementSemantically(cached, out string uiaOutcome))
+                try
                 {
-                    var uiaRes = new ActionResult
+                    if (target != null)
                     {
-                        Action = "click",
-                        Details = new Dictionary<string, object?>
-                        {
-                            ["mode"] = "element_index_uia_semantic",
-                            ["windowId"] = win.Id,
-                            ["element"] = elementDesc,
-                            ["uiaOutcome"] = uiaOutcome,
-                            ["screenCurtainActive"] = curtain != null
-                        }
-                    };
-                    uiaRes.RefreshedState = await MaybeRefreshAsync(win.Id, refresh, settleMs, ct).ConfigureAwait(false);
-                    uiaRes.PostActionSummary = BuildPostActionSummary(priorFg, win.Id, uiaRes.RefreshedState);
-                    if (restoreFocus)
-                    {
-                        uiaRes.Details["focusRestored"] = TryRestorePreviousFocus(priorFg, win.Id);
-                        restoreHandled = true;
+                        (cached, targetRelease) = await ResolveSingleTargetElementAsync(win, target, "click", ct).ConfigureAwait(false);
                     }
-                    return uiaRes;
-                }
+                    else
+                    {
+                        lease = State.TryAcquireElement(win.Id, elementIndex!.Value, out var acquireErr);
+                        if (lease == null)
+                            throw new InvalidOperationException(acquireErr ?? "Element not found.");
+                        ValidateObservationWindowMatch(lease.Observation, win);
+                        cached = lease.Element;
+                    }
 
-                // Semantic UIA was unsupported (or right/double/modifier click requested); physical mouse click is needed.
-                if (curtain != null && curtain.BlocksMouseClicks)
+                    elementDesc = isTargetSelector
+                        ? $"target{target!.Describe()} -> {cached.ControlType} \"{cached.Name}\""
+                        : $"[{cached.Index}] {cached.ControlType} \"{cached.Name}\"";
+
+                    var curtain = Windows.DetectScreenCurtain(win.Id);
+                    bool simpleLeftClick = button.Equals("left", StringComparison.OrdinalIgnoreCase) &&
+                                           clickCount == 1 &&
+                                           (modifiers == null || modifiers.Count == 0);
+
+                    // Attempt pure UIA semantic activation FIRST (before ActivateWindow or GetElementClickPoint):
+                    // preserves screen reader focus, works for offscreen/0x0 UIA controls, and works privately under Screen Curtain!
+                    if (simpleLeftClick && Uia.TryActivateElementSemantically(cached, out string uiaOutcome))
+                    {
+                        NotifyWgcInput(win.Id);
+                        var uiaRes = new ActionResult
+                        {
+                            Action = "click",
+                            Details = new Dictionary<string, object?>
+                            {
+                                ["mode"] = isTargetSelector ? "target_uia_semantic" : "element_index_uia_semantic",
+                                ["windowId"] = win.Id,
+                                ["element"] = elementDesc,
+                                ["uiaOutcome"] = uiaOutcome,
+                                ["screenCurtainActive"] = curtain != null
+                            }
+                        };
+                        uiaRes.RefreshedState = await MaybeRefreshAsync(win.Id, refresh, settleMs, ct).ConfigureAwait(false);
+                        uiaRes.PostActionSummary = BuildPostActionSummary(priorFg, win.Id, uiaRes.RefreshedState);
+                        if (restoreFocus)
+                        {
+                            uiaRes.Details["focusRestored"] = TryRestorePreviousFocus(priorFg, win.Id);
+                            restoreHandled = true;
+                        }
+                        return uiaRes;
+                    }
+
+                    // Semantic UIA was unsupported (or right/double/modifier click requested); physical mouse click is needed.
+                    if (curtain != null && curtain.BlocksMouseClicks)
+                    {
+                        throw new InvalidOperationException(BuildScreenCurtainBlockedMessage(curtain, "click", hasElementIndex: true));
+                    }
+
+                    ActivateAndVerifyForeground(win.Id, "click");
+                    await Task.Delay(50, ct).ConfigureAwait(false);
+
+                    (screenX, screenY) = Uia.GetElementClickPoint(cached);
+                    var occ = await CheckPointOcclusionAsync(win.Id, screenX, screenY, ct).ConfigureAwait(false);
+
+                    if (occ.IsScreenCurtain)
+                        throw new InvalidOperationException(BuildScreenCurtainBlockedMessage(occ, "click", hasElementIndex: true));
+                    if (!occ.IsTarget)
+                        throw new InvalidOperationException(BuildOccludedPointMessage(occ, screenX, screenY));
+
+                    targetMode = isTargetSelector ? "target_selector" : "element_index";
+                    Input.Click(screenX, screenY, button, clickCount, modifiers, ct);
+                    NotifyWgcInput(win.Id);
+                }
+                finally
                 {
-                    throw new InvalidOperationException(BuildScreenCurtainBlockedMessage(curtain, "click", hasElementIndex: true));
+                    lease?.Dispose();
+                    targetRelease?.Invoke();
                 }
-
-                ActivateAndVerifyForeground(win.Id, "click");
-                await Task.Delay(50, ct).ConfigureAwait(false);
-
-                (screenX, screenY) = Uia.GetElementClickPoint(cached);
-                var occ = await CheckPointOcclusionAsync(win.Id, screenX, screenY, ct).ConfigureAwait(false);
-
-                if (occ.IsScreenCurtain)
-                    throw new InvalidOperationException(BuildScreenCurtainBlockedMessage(occ, "click", hasElementIndex: true));
-                if (!occ.IsTarget)
-                    throw new InvalidOperationException(BuildOccludedPointMessage(occ, screenX, screenY));
-
-                targetMode = "element_index";
-                Input.Click(screenX, screenY, button, clickCount, modifiers, ct);
             }
             else if (x.HasValue && y.HasValue)
             {
@@ -708,10 +1033,11 @@ public sealed class ComputerUseService : IDisposable
                 }
 
                 Input.Click(screenX, screenY, button, clickCount, modifiers, ct);
+                NotifyWgcInput(effectiveWinId);
             }
             else
             {
-                throw new ArgumentException("Provide either element_index OR both x and y coordinates.");
+                throw new ArgumentException("Provide element_index, target, OR both x and y coordinates.");
             }
 
             var res = new ActionResult
@@ -747,30 +1073,50 @@ public sealed class ComputerUseService : IDisposable
 
     public async Task<ActionResult> SetValueAsync(
         long windowId,
-        int elementIndex,
+        int? elementIndex,
         string value,
         string refresh = "none",
         int settleMs = 180,
         CancellationToken ct = default,
         bool sensitive = false,
-        bool restoreFocus = false)
+        bool restoreFocus = false,
+        UiaTargetSelector? target = null)
     {
         ct.ThrowIfCancellationRequested();
         EnsureDesktopUnlocked();
 
+        if ((elementIndex.HasValue && target != null) || (!elementIndex.HasValue && target == null))
+        {
+            throw new ComputerUseException(
+                ComputerUseErrorCodes.InvalidArgument,
+                "set_value",
+                "none",
+                "Provide exactly one of element_index or target for set_value.");
+        }
+
         IntPtr priorFg = GetForegroundWindow();
         var win = Windows.GetWindow(windowId);
 
-        using var lease = State.TryAcquireElement(windowId, elementIndex, out var acquireErr);
-        if (lease == null)
-            throw new InvalidOperationException(acquireErr ?? "Element not found.");
-
-        ValidateObservationWindowMatch(lease.Observation, win);
-        var cached = lease.Element;
+        SessionState.ElementLease? lease = null;
+        Action? targetRelease = null;
+        CachedElement cached;
 
         bool restoreHandled = false;
         try
         {
+            if (target != null)
+            {
+                (cached, targetRelease) = await ResolveSingleTargetElementAsync(win, target, "set_value", ct).ConfigureAwait(false);
+            }
+            else
+            {
+                lease = State.TryAcquireElement(windowId, elementIndex!.Value, out var acquireErr);
+                if (lease == null)
+                    throw new InvalidOperationException(acquireErr ?? "Element not found.");
+                ValidateObservationWindowMatch(lease.Observation, win);
+                cached = lease.Element;
+            }
+
             string method;
             // Attempt pure UIA ValuePattern FIRST — without stealing focus or relying on coordinates!
             if (!Uia.TrySetValue(cached, value, out method))
@@ -853,13 +1199,16 @@ public sealed class ComputerUseService : IDisposable
                 }
             }
 
+            NotifyWgcInput(windowId);
             var res = new ActionResult
             {
                 Action = "set_value",
                 Details = new Dictionary<string, object?>
                 {
                     ["windowId"] = windowId,
-                    ["element"] = $"[{cached.Index}] {cached.ControlType} \"{cached.Name}\"",
+                    ["element"] = target != null
+                        ? $"target{target.Describe()} -> {cached.ControlType} \"{cached.Name}\""
+                        : $"[{cached.Index}] {cached.ControlType} \"{cached.Name}\"",
                     ["method"] = method,
                     ["length"] = value.Length,
                     ["sensitive"] = sensitive
@@ -876,6 +1225,8 @@ public sealed class ComputerUseService : IDisposable
         }
         finally
         {
+            lease?.Dispose();
+            targetRelease?.Invoke();
             if (restoreFocus && !restoreHandled)
                 TryRestorePreviousFocus(priorFg, windowId);
         }
@@ -911,6 +1262,7 @@ public sealed class ComputerUseService : IDisposable
             }
 
             string usedMethod = Input.TypeText(text, method: method, clearFirst: clearFirst, pressEnter: pressEnter, sensitive: sensitive, ct: ct);
+            NotifyWgcInput(windowId);
 
             var res = new ActionResult
             {
@@ -1005,6 +1357,7 @@ public sealed class ComputerUseService : IDisposable
                 }
             }
 
+            NotifyWgcInput(windowId);
             var res = new ActionResult
             {
                 Action = "press_key",
@@ -1063,6 +1416,7 @@ public sealed class ComputerUseService : IDisposable
 
             int clamped = Math.Clamp(durationMs, 30, 15000);
             Input.HoldKey(key, clamped, useScanCode: useScanCode, allowScreenReaderKeys: allowScreenReaderKeys, ct: ct);
+            NotifyWgcInput(windowId);
 
             var res = new ActionResult
             {
@@ -1120,6 +1474,7 @@ public sealed class ComputerUseService : IDisposable
         }
 
         Input.MoveMouseRelative(dx, dy, steps, durationMs, ct);
+        NotifyWgcInput(windowId);
 
         var res = new ActionResult
         {
@@ -1212,6 +1567,7 @@ public sealed class ComputerUseService : IDisposable
         }
 
         Input.Scroll(screenX, screenY, scrollX, scrollY, ct);
+        NotifyWgcInput(effectiveWinId);
 
         var res = new ActionResult
         {
@@ -1318,6 +1674,7 @@ public sealed class ComputerUseService : IDisposable
         }
 
         Input.Drag(sx1, sy1, sx2, sy2, button, durationMs, ct);
+        NotifyWgcInput(effectiveWinId);
 
         var res = new ActionResult
         {
@@ -1338,82 +1695,114 @@ public sealed class ComputerUseService : IDisposable
 
     public async Task<ActionResult> PerformSecondaryActionAsync(
         long windowId,
-        int elementIndex,
+        int? elementIndex,
         string action,
         string refresh = "none",
         int settleMs = 180,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        UiaTargetSelector? target = null)
     {
         ct.ThrowIfCancellationRequested();
         EnsureDesktopUnlocked();
 
+        if ((elementIndex.HasValue && target != null) || (!elementIndex.HasValue && target == null))
+        {
+            throw new ComputerUseException(
+                ComputerUseErrorCodes.InvalidArgument,
+                "secondary_action",
+                "none",
+                "Provide exactly one of element_index or target for secondary_action.");
+        }
+
         IntPtr priorFg = GetForegroundWindow();
         var win = Windows.GetWindow(windowId);
 
-        using var lease = State.TryAcquireElement(windowId, elementIndex, out var acquireErr);
-        if (lease == null)
-            throw new InvalidOperationException(acquireErr ?? "Element not found.");
+        SessionState.ElementLease? lease = null;
+        Action? targetRelease = null;
+        CachedElement cached;
 
-        ValidateObservationWindowMatch(lease.Observation, win);
-        var cached = lease.Element;
-
-        var curtain = Windows.DetectScreenCurtain(windowId);
-        bool curtainBlocksMouse = curtain != null && curtain.BlocksMouseClicks;
-        string norm = (action ?? "").Trim().ToLowerInvariant().Replace("_", " ").Replace("-", " ");
-
-        string outcome;
-        if (norm is "context menu" or "contextmenu" or "right click" or "rightclick")
+        try
         {
-            if (curtainBlocksMouse)
+            if (target != null)
             {
-                outcome = Uia.PerformSecondaryAction(cached, action!, Input, allowMouseFallback: false);
+                (cached, targetRelease) = await ResolveSingleTargetElementAsync(win, target, "secondary_action", ct).ConfigureAwait(false);
             }
             else
             {
-                ActivateAndVerifyForeground(windowId, "secondary_action");
-                await Task.Delay(40, ct).ConfigureAwait(false);
-                var (sx, sy) = Uia.GetElementClickPoint(cached);
-                await EnsurePointNotOccludedAsync(windowId, sx, sy, "right-click", ct).ConfigureAwait(false);
-                outcome = Uia.PerformSecondaryAction(cached, action!, Input, allowMouseFallback: true);
+                lease = State.TryAcquireElement(windowId, elementIndex!.Value, out var acquireErr);
+                if (lease == null)
+                    throw new InvalidOperationException(acquireErr ?? "Element not found.");
+                ValidateObservationWindowMatch(lease.Observation, win);
+                cached = lease.Element;
             }
-        }
-        else if (norm is "invoke" or "click" or "press" or "scroll up" or "scrollup" or "scroll down" or "scrolldown" or "scroll left" or "scrollleft" or "scroll right" or "scrollright")
-        {
-            // Try pure UIA FIRST without activating the window or stealing screen reader focus!
-            try
+
+            var curtain = Windows.DetectScreenCurtain(windowId);
+            bool curtainBlocksMouse = curtain != null && curtain.BlocksMouseClicks;
+            string norm = (action ?? "").Trim().ToLowerInvariant().Replace("_", " ").Replace("-", " ");
+
+            string outcome;
+            if (norm is "context menu" or "contextmenu" or "right click" or "rightclick")
             {
+                if (curtainBlocksMouse)
+                {
+                    outcome = Uia.PerformSecondaryAction(cached, action!, Input, allowMouseFallback: false);
+                }
+                else
+                {
+                    ActivateAndVerifyForeground(windowId, "secondary_action");
+                    await Task.Delay(40, ct).ConfigureAwait(false);
+                    var (sx, sy) = Uia.GetElementClickPoint(cached);
+                    await EnsurePointNotOccludedAsync(windowId, sx, sy, "right-click", ct).ConfigureAwait(false);
+                    outcome = Uia.PerformSecondaryAction(cached, action!, Input, allowMouseFallback: true);
+                }
+            }
+            else if (norm is "invoke" or "click" or "press" or "scroll up" or "scrollup" or "scroll down" or "scrolldown" or "scroll left" or "scrollleft" or "scroll right" or "scrollright")
+            {
+                // Try pure UIA FIRST without activating the window or stealing screen reader focus!
+                try
+                {
+                    outcome = Uia.PerformSecondaryAction(cached, action!, Input, allowMouseFallback: false);
+                }
+                catch (InvalidOperationException ex) when (!curtainBlocksMouse && ex.Message.Contains("fallback is blocked", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Pure UIA pattern unavailable and no blocking Screen Curtain: activate, verify occlusion, then allow mouse fallback.
+                    ActivateAndVerifyForeground(windowId, "secondary_action");
+                    await Task.Delay(40, ct).ConfigureAwait(false);
+                    var (sx, sy) = Uia.GetElementClickPoint(cached);
+                    await EnsurePointNotOccludedAsync(windowId, sx, sy, norm.StartsWith("scroll", StringComparison.Ordinal) ? "scroll" : "click", ct).ConfigureAwait(false);
+                    outcome = Uia.PerformSecondaryAction(cached, action!, Input, allowMouseFallback: true);
+                }
+            }
+            else
+            {
+                // Pure UIA action (Expand, Collapse, Toggle, Select, AddToSelection, RemoveFromSelection, ScrollIntoView, Focus, Raise, Increment, Decrement)
                 outcome = Uia.PerformSecondaryAction(cached, action!, Input, allowMouseFallback: false);
             }
-            catch (InvalidOperationException ex) when (!curtainBlocksMouse && ex.Message.Contains("fallback is blocked", StringComparison.OrdinalIgnoreCase))
-            {
-                // Pure UIA pattern unavailable and no blocking Screen Curtain: activate, verify occlusion, then allow mouse fallback.
-                ActivateAndVerifyForeground(windowId, "secondary_action");
-                await Task.Delay(40, ct).ConfigureAwait(false);
-                var (sx, sy) = Uia.GetElementClickPoint(cached);
-                await EnsurePointNotOccludedAsync(windowId, sx, sy, norm.StartsWith("scroll", StringComparison.Ordinal) ? "scroll" : "click", ct).ConfigureAwait(false);
-                outcome = Uia.PerformSecondaryAction(cached, action!, Input, allowMouseFallback: true);
-            }
-        }
-        else
-        {
-            // Pure UIA action (Expand, Collapse, Toggle, Select, AddToSelection, RemoveFromSelection, ScrollIntoView, Focus, Raise, Increment, Decrement)
-            outcome = Uia.PerformSecondaryAction(cached, action!, Input, allowMouseFallback: false);
-        }
 
-        var res = new ActionResult
-        {
-            Action = "secondary_action",
-            Details = new Dictionary<string, object?>
+            NotifyWgcInput(windowId);
+
+            var res = new ActionResult
             {
-                ["windowId"] = windowId,
-                ["element"] = $"[{cached.Index}] {cached.ControlType} \"{cached.Name}\"",
-                ["requestedAction"] = action,
-                ["outcome"] = outcome
-            }
-        };
-        res.RefreshedState = await MaybeRefreshAsync(windowId, refresh, settleMs, ct).ConfigureAwait(false);
-        res.PostActionSummary = BuildPostActionSummary(priorFg, windowId, res.RefreshedState);
-        return res;
+                Action = "secondary_action",
+                Details = new Dictionary<string, object?>
+                {
+                    ["windowId"] = windowId,
+                    ["element"] = target != null
+                        ? $"target{target.Describe()} -> {cached.ControlType} \"{cached.Name}\""
+                        : $"[{cached.Index}] {cached.ControlType} \"{cached.Name}\"",
+                    ["requestedAction"] = action,
+                    ["outcome"] = outcome
+                }
+            };
+            res.RefreshedState = await MaybeRefreshAsync(windowId, refresh, settleMs, ct).ConfigureAwait(false);
+            res.PostActionSummary = BuildPostActionSummary(priorFg, windowId, res.RefreshedState);
+            return res;
+        }
+        finally
+        {
+            lease?.Dispose();
+            targetRelease?.Invoke();
+        }
     }
 
     public async Task<ActionResult> ExecuteSequenceAsync(
@@ -1458,10 +1847,13 @@ public sealed class ComputerUseService : IDisposable
                     throw new ArgumentException($"Sequence step at index {stepIndex} is missing required string 'type'.");
 
                 bool isWaitStep = type is "wait" or "sleep";
+                var clickStepTarget = type == "click" ? TryGetStepTarget(step, "target") : null;
                 bool isPureUiaClick = type == "click" &&
-                                      TryGetStepInt(step, "element_index").HasValue &&
+                                      (TryGetStepInt(step, "element_index").HasValue || clickStepTarget != null) &&
                                       !TryGetStepDouble(step, "x").HasValue &&
                                       !TryGetStepDouble(step, "y").HasValue;
+                bool hasScreenshotTarget = (type is "click" or "scroll") &&
+                                           !string.IsNullOrWhiteSpace(TryGetStepString(step, "screenshot_id"));
                 if (!isWaitStep && !isPureUiaClick)
                 {
                     if (windowId.HasValue && windowId.Value != 0)
@@ -1476,7 +1868,7 @@ public sealed class ComputerUseService : IDisposable
                             }
                         }
                     }
-                    else
+                    else if (!hasScreenshotTarget)
                     {
                         EnsureForegroundNotHigherPrivilegeIfUntargeted($"sequence step {stepIndex} ({type})");
                     }
@@ -1567,7 +1959,7 @@ public sealed class ComputerUseService : IDisposable
                         string btn = TryGetStepString(step, "button") ?? "left";
                         int cnt = TryGetStepInt(step, "click_count") ?? TryGetStepInt(step, "clicks") ?? 1;
                         var mods = TryGetStepStringList(step, "modifiers");
-                        await ClickAsync(windowId, idx, x, y, ssId, btn, cnt, mods, "none", 0, ct).ConfigureAwait(false);
+                        await ClickAsync(windowId, idx, x, y, ssId, btn, cnt, mods, "none", 0, ct, target: clickStepTarget).ConfigureAwait(false);
                         break;
                     }
 
@@ -1655,6 +2047,7 @@ public sealed class ComputerUseService : IDisposable
                 ["elapsedMs"] = seqSw.ElapsedMilliseconds
             }
         };
+        NotifyWgcInput(windowId);
         res.RefreshedState = await MaybeRefreshAsync(windowId, refresh, settleMs, ct).ConfigureAwait(false);
         res.PostActionSummary = BuildPostActionSummary(priorFg, windowId, res.RefreshedState);
         return res;
@@ -1935,6 +2328,21 @@ public sealed class ComputerUseService : IDisposable
                 throw new ArgumentException($"Step parameter '{key}' elements must be strings.");
         }
         return list;
+    }
+
+    private static UiaTargetSelector? TryGetStepTarget(JsonObject obj, string key)
+    {
+        if (!obj.TryGetPropertyValue(key, out var node) || node == null) return null;
+        if (node is not JsonObject targetObj)
+            throw new ArgumentException($"Step parameter '{key}' must be an object with name, role, and/or automationId.");
+
+        string? name = TryGetStepString(targetObj, "name");
+        string? role = TryGetStepString(targetObj, "role");
+        string? autoId = TryGetStepString(targetObj, "automationId") ?? TryGetStepString(targetObj, "automation_id");
+        var selector = new UiaTargetSelector { Name = name, Role = role, AutomationId = autoId };
+        if (!selector.HasAnyCriterion)
+            throw new ArgumentException($"Step parameter '{key}' must specify at least one of name, role, or automationId.");
+        return selector;
     }
 
     public void Dispose()

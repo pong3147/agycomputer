@@ -679,8 +679,8 @@ public sealed class InputEngine : IDisposable
         {
             try
             {
-                var (tnx, tny) = ToVirtualDesktopAbsolute(toX, toY);
-                SendMouseEvent(tnx, tny, upFlag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, "mouse_drag_up");
+                // Release the mouse button in place so cancellation or error mid-drag never teleports and drops at destination.
+                SendMouseEvent(0, 0, upFlag, "mouse_drag_up");
             }
             catch { }
             finally

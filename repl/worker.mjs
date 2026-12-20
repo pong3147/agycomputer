@@ -60,12 +60,34 @@ function exitCleanly() {
   process.exit(0);
 }
 
+function sanitizeHostStackText(text) {
+  if (typeof text !== "string" || text.length === 0) return "";
+  const lines = text.split("\n");
+  const kept = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (
+      line.includes("worker.mjs") ||
+      line.includes("file:///") ||
+      line.includes("node:internal") ||
+      line.includes("node:readline") ||
+      line.includes("node:events")
+    ) {
+      continue;
+    }
+    kept.push(line);
+  }
+  return kept.length > 0 ? kept.join("\n") : lines[0];
+}
+
 function safeHostErrorString(err) {
   // Never pass host-realm Error instances into the VM formatter.
   if (err instanceof Error) {
-    return typeof err.stack === "string" && err.stack.length > 0
-      ? err.stack
-      : `${err.name || "Error"}: ${err.message || ""}`;
+    const raw =
+      typeof err.stack === "string" && err.stack.length > 0
+        ? err.stack
+        : `${err.name || "Error"}: ${err.message || ""}`;
+    return sanitizeHostStackText(raw);
   }
   if (vmBridge && typeof vmBridge.formatError === "function") {
     try {
@@ -110,7 +132,7 @@ function reportBackgroundError(kind, errorText, originEvalId) {
   }
 }
 
-function reportEvalResult(id, ok, isUndefined, formattedValue, errorText) {
+function reportEvalResult(id, ok, isUndefined, formattedValue, errorText, errorCode, errorOperation, errorOutcome) {
   try {
     if (typeof id !== "number" && typeof id !== "string") return;
     if (activeEvalId !== id) return;
@@ -130,14 +152,16 @@ function reportEvalResult(id, ok, isUndefined, formattedValue, errorText) {
       );
     } else {
       const errStr = typeof errorText === "string" && errorText.length > 0 ? errorText : "JS execution failed";
-      sendMsg(
-        makeFrame({
-          type: "eval_result",
-          id,
-          ok: false,
-          error: errStr,
-        })
-      );
+      const frame = makeFrame({
+        type: "eval_result",
+        id,
+        ok: false,
+        error: errStr,
+      });
+      if (typeof errorCode === "string" && errorCode.length > 0) frame.errorCode = errorCode;
+      if (typeof errorOperation === "string" && errorOperation.length > 0) frame.errorOperation = errorOperation;
+      if (typeof errorOutcome === "string" && errorOutcome.length > 0) frame.errorOutcome = errorOutcome;
+      sendMsg(frame);
     }
     if (stdinClosed) {
       exitCleanly();
@@ -703,6 +727,8 @@ const bootstrapScript = new vm.Script(
   const vmStringToLowerCase = String.prototype.toLowerCase;
   const vmStringTrim = String.prototype.trim;
   const vmStringSlice = String.prototype.slice;
+  const vmStringSplit = String.prototype.split;
+  const vmStringIndexOf = String.prototype.indexOf;
 
   const vmObjectCreate = Object.create;
   const vmObjectFreeze = Object.freeze;
@@ -968,6 +994,30 @@ const bootstrapScript = new vm.Script(
     }
   };
 
+  const stripHostStackFrames = (st) => {
+    if (typeof st !== "string" || st.length === 0) return st;
+    try {
+      const lines = vmReflectApply(vmStringSplit, st, ["\\n"]);
+      const kept = [];
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (
+          vmReflectApply(vmStringIndexOf, line, ["worker.mjs"]) !== -1 ||
+          vmReflectApply(vmStringIndexOf, line, ["file:///"]) !== -1 ||
+          vmReflectApply(vmStringIndexOf, line, ["node:internal"]) !== -1 ||
+          vmReflectApply(vmStringIndexOf, line, ["node:readline"]) !== -1 ||
+          vmReflectApply(vmStringIndexOf, line, ["node:events"]) !== -1
+        ) {
+          continue;
+        }
+        vmReflectApply(vmArrayPush, kept, [line]);
+      }
+      return kept.length > 0 ? vmReflectApply(vmArrayJoin, kept, ["\\n"]) : lines[0];
+    } catch {
+      return st;
+    }
+  };
+
   const safeFormatError = (err) => {
     if (err === undefined) return "undefined";
     if (err === null) return "null";
@@ -975,7 +1025,7 @@ const bootstrapScript = new vm.Script(
       if (typeof err === "object") {
         const st = err.stack;
         if (typeof st === "string" && st.length > 0) {
-          return st;
+          return stripHostStackFrames(st);
         }
         const msg = err.message;
         if (typeof msg === "string" && msg.length > 0) {
@@ -988,6 +1038,27 @@ const bootstrapScript = new vm.Script(
       // Fall back to safe formatter.
     }
     return safeFormat(err);
+  };
+
+  const extractErrorMeta = (err) => {
+    let code = "";
+    let op = "";
+    let outcome = "";
+    if (err && typeof err === "object") {
+      try {
+        const c = err.code;
+        if (typeof c === "string" && c.length > 0) code = c;
+      } catch {}
+      try {
+        const o = err.operation;
+        if (typeof o === "string" && o.length > 0) op = o;
+      } catch {}
+      try {
+        const oc = err.outcome;
+        if (typeof oc === "string" && oc.length > 0) outcome = oc;
+      } catch {}
+    }
+    return { code, op, outcome };
   };
 
   const writeOut = (...args) => {
@@ -1105,7 +1176,7 @@ const bootstrapScript = new vm.Script(
     if (typeof fn !== "function") {
       throw new VmTypeError('The "callback" argument must be of type function.');
     }
-    if (vmTimers.size >= MAX_ACTIVE_TIMERS) {
+    if (vmReflectApply(vmMapSizeGetter, vmTimers, []) >= MAX_ACTIVE_TIMERS) {
       throw new VmError("Too many active timers (limit " + MAX_ACTIVE_TIMERS + ").");
     }
     const rawMs = VmNumber(ms);
@@ -1139,7 +1210,7 @@ const bootstrapScript = new vm.Script(
   let nextRpcId = 1;
   const vmPendingRpc = new VmMap();
 
-  const deliverRpc = (reqId, ok, payloadStr) => {
+  const deliverRpc = (reqId, ok, payloadStr, errCode, errOp, errOutcome) => {
     const entry = vmReflectApply(vmMapGet, vmPendingRpc, [reqId]);
     if (!entry) return;
     vmReflectApply(vmMapDelete, vmPendingRpc, [reqId]);
@@ -1152,7 +1223,16 @@ const bootstrapScript = new vm.Script(
       }
     } else {
       const errText = typeof payloadStr === "string" && payloadStr.length > 0 ? payloadStr : "RPC call failed";
-      entry.reject(new VmError(errText));
+      const vmErr = new VmError(errText);
+      try {
+        if (typeof vmErr.stack === "string") {
+          vmErr.stack = stripHostStackFrames(vmErr.stack);
+        }
+      } catch {}
+      if (typeof errCode === "string" && errCode.length > 0) vmErr.code = errCode;
+      if (typeof errOp === "string" && errOp.length > 0) vmErr.operation = errOp;
+      if (typeof errOutcome === "string" && errOutcome.length > 0) vmErr.outcome = errOutcome;
+      entry.reject(vmErr);
     }
   };
 
@@ -1188,7 +1268,13 @@ const bootstrapScript = new vm.Script(
     vmReflectApply(vmMapDelete, vmPendingFetch, [fetchId]);
     if (!ok) {
       const errText = typeof payloadStr === "string" && payloadStr.length > 0 ? payloadStr : "fetch failed";
-      entry.reject(new VmError(errText));
+      const fetchErr = new VmError(errText);
+      try {
+        if (typeof fetchErr.stack === "string") {
+          fetchErr.stack = stripHostStackFrames(fetchErr.stack);
+        }
+      } catch {}
+      entry.reject(fetchErr);
       return;
     }
     try {
@@ -1340,6 +1426,14 @@ const bootstrapScript = new vm.Script(
       if (ssIdCamel != null && out.screenshot_id == null) {
         out.screenshot_id = ssIdCamel;
       }
+      const afterIdCamel = out.afterId;
+      if (afterIdCamel != null && out.after_id == null && out.after_screenshot_id == null) {
+        out.after_screenshot_id = afterIdCamel;
+      }
+      const afterIdSnake = out.after_id;
+      if (afterIdSnake != null && out.after_screenshot_id == null) {
+        out.after_screenshot_id = afterIdSnake;
+      }
       const sxCamel = out.scrollX;
       if (sxCamel != null && out.scroll_x == null) out.scroll_x = sxCamel;
       const syCamel = out.scrollY;
@@ -1440,6 +1534,102 @@ const bootstrapScript = new vm.Script(
 
       release_all_inputs: (opts) => callHost("release_all_inputs", typeof opts === "boolean" ? { release_common_modifiers: opts } : (opts === undefined || opts === null ? {} : opts)),
 
+      read_pixels: (opts) => callHost("read_pixels", normalizeWindowArg(opts)),
+
+      async wait_for_pixels(opts) {
+        const norm = normalizeWindowArg(opts);
+        if (!norm || typeof norm !== "object" || vmArrayIsArray(norm)) {
+          const e = new VmTypeError("sky.wait_for_pixels requires an options object.");
+          e.code = "INVALID_ARGUMENT";
+          e.operation = "wait_for_pixels";
+          e.outcome = "none";
+          throw e;
+        }
+        const matchFn = norm.match;
+        if (typeof matchFn !== "function") {
+          const e = new VmTypeError("sky.wait_for_pixels requires a synchronous match(colors) function.");
+          e.code = "INVALID_ARGUMENT";
+          e.operation = "wait_for_pixels";
+          e.outcome = "none";
+          throw e;
+        }
+        const rawTimeout = norm.timeout_ms == null ? 5000 : VmNumber(norm.timeout_ms);
+        const timeoutMs = vmNumberIsFinite(rawTimeout) && rawTimeout >= 0 ? vmMathMin(60000, vmMathFloor(rawTimeout)) : 5000;
+        const rawInterval = norm.interval_ms == null ? 50 : VmNumber(norm.interval_ms);
+        const intervalMs = vmNumberIsFinite(rawInterval) && rawInterval > 0 ? vmMathMax(15, vmMathMin(1000, vmMathFloor(rawInterval))) : 50;
+
+        const baseArgs = vmObjectCreate(null);
+        if (norm.window_id != null) baseArgs.window_id = norm.window_id;
+        baseArgs.points = norm.points;
+        if (norm.prefer_wgc != null) baseArgs.prefer_wgc = norm.prefer_wgc;
+
+        const startMs = vmReflectApply(vmDateGetTime, new VmDate(), []);
+        const deadline = startMs + timeoutMs;
+        let lastSerial = 0;
+
+        while (true) {
+          const callArgs = vmObjectAssign(vmObjectCreate(null), baseArgs);
+          if (lastSerial > 0) {
+            const rem = deadline - vmReflectApply(vmDateGetTime, new VmDate(), []);
+            if (rem <= 0) {
+              const e = new VmError("sky.wait_for_pixels timed out after " + timeoutMs + "ms.");
+              e.code = "TIMEOUT";
+              e.operation = "wait_for_pixels";
+              e.outcome = "none";
+              throw e;
+            }
+            callArgs.after_serial = lastSerial;
+            callArgs.wait_ms = vmMathMax(15, vmMathMin(intervalMs, rem));
+          }
+          const res = await callHost("read_pixels", callArgs);
+          const colors = res && vmArrayIsArray(res.colors) ? res.colors : [];
+          lastSerial = res && typeof res.serial === "number" && res.serial > 0 ? res.serial : 0;
+          const matched = vmReflectApply(matchFn, undefined, [colors, res]);
+          if (typeof matched !== "boolean") {
+            const e = new VmTypeError("sky.wait_for_pixels match(colors) predicate must return a boolean.");
+            e.code = "INVALID_ARGUMENT";
+            e.operation = "wait_for_pixels";
+            e.outcome = "none";
+            throw e;
+          }
+          if (matched) {
+            const nowMs = vmReflectApply(vmDateGetTime, new VmDate(), []);
+            return vmObjectAssign(vmObjectCreate(null), res, {
+              matched: true,
+              elapsedMs: vmMathMax(0, nowMs - startMs),
+            });
+          }
+          const nowMs = vmReflectApply(vmDateGetTime, new VmDate(), []);
+          const remaining = deadline - nowMs;
+          if (timeoutMs === 0 || remaining <= 0) {
+            const e = new VmError("sky.wait_for_pixels timed out after " + timeoutMs + "ms.");
+            e.code = "TIMEOUT";
+            e.operation = "wait_for_pixels";
+            e.outcome = "none";
+            throw e;
+          }
+          if (lastSerial === 0) {
+            await new VmPromise((r) => vmSetTimeout(r, vmMathMin(intervalMs, remaining)));
+          }
+        }
+      },
+
+      wait_for: (opts) => callHost("wait_for", normalizeWindowArg(opts)),
+
+      async wait_for_change(opts) {
+        const norm = normalizeWindowArg(opts);
+        let shouldEmit = false;
+        if (norm && typeof norm === "object" && !vmArrayIsArray(norm)) {
+          shouldEmit = norm.emit === true;
+          delete norm.emit;
+        }
+        const res = await callHost("wait_for_change", norm);
+        if (shouldEmit && res && res.screenshot) {
+          emitImage(res.screenshot);
+        }
+        return res;
+      },
+
       wait: (opts) => callHost("wait", typeof opts === "number" ? { ms: opts } : (opts === undefined || opts === null ? {} : opts)),
     })
   );
@@ -1472,7 +1662,8 @@ const bootstrapScript = new vm.Script(
     try {
       promise = cellFn();
     } catch (err) {
-      _h.reportEvalResult(id, false, true, "", safeFormatError(err));
+      const meta = extractErrorMeta(err);
+      _h.reportEvalResult(id, false, true, "", safeFormatError(err), meta.code, meta.op, meta.outcome);
       return;
     }
     vmReflectApply(vmPromiseThen, promise, [
@@ -1480,13 +1671,15 @@ const bootstrapScript = new vm.Script(
         try {
           const isUndef = val === undefined;
           const formatted = isUndef ? "" : safeFormat(val);
-          _h.reportEvalResult(id, true, isUndef, typeof formatted === "string" ? formatted : "", "");
+          _h.reportEvalResult(id, true, isUndef, typeof formatted === "string" ? formatted : "", "", "", "", "");
         } catch (err) {
-          _h.reportEvalResult(id, false, true, "", safeFormatError(err));
+          const meta = extractErrorMeta(err);
+          _h.reportEvalResult(id, false, true, "", safeFormatError(err), meta.code, meta.op, meta.outcome);
         }
       },
       (err) => {
-        _h.reportEvalResult(id, false, true, "", safeFormatError(err));
+        const meta = extractErrorMeta(err);
+        _h.reportEvalResult(id, false, true, "", safeFormatError(err), meta.code, meta.op, meta.outcome);
       },
     ]);
   };
@@ -1577,8 +1770,11 @@ rl.on("line", (line) => {
     const payload = msg.ok
       ? (msg.result === undefined ? "null" : hostJsonStringify(msg.result))
       : String(msg.error || "RPC call failed");
+    const errCode = !msg.ok && typeof msg.code === "string" ? msg.code : "";
+    const errOp = !msg.ok && typeof msg.operation === "string" ? msg.operation : "";
+    const errOutcome = !msg.ok && typeof msg.outcome === "string" ? msg.outcome : "";
     try {
-      vmBridge.deliverRpc(reqId, Boolean(msg.ok), payload);
+      vmBridge.deliverRpc(reqId, Boolean(msg.ok), payload, errCode, errOp, errOutcome);
     } catch (err) {
       reportBackgroundError("uncaughtException", safeHostErrorString(err), ownerEvalId);
     }

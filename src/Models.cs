@@ -166,6 +166,8 @@ public sealed class CachedScreenshot
     public double ScaleX { get; set; } = 1.0;
     public double ScaleY { get; set; } = 1.0;
     public DateTime CapturedAtUtc { get; set; } = DateTime.UtcNow;
+    public string CaptureMethod { get; set; } = "";
+    [JsonIgnore] public BgraFrame? BaselineFrame { get; set; }
 
     public (int ScreenX, int ScreenY) ToScreenPoint(double imgX, double imgY)
     {
@@ -173,6 +175,84 @@ public sealed class CachedScreenshot
         int sy = OriginY + (int)Math.Round(imgY * ScaleY);
         return (sx, sy);
     }
+}
+
+public sealed class UiaTargetSelector
+{
+    [JsonPropertyName("name")] public string? Name { get; set; }
+    [JsonPropertyName("role")] public string? Role { get; set; }
+    [JsonPropertyName("automationId")] public string? AutomationId { get; set; }
+
+    public bool HasAnyCriterion =>
+        !string.IsNullOrEmpty(Name) ||
+        !string.IsNullOrEmpty(Role) ||
+        !string.IsNullOrEmpty(AutomationId);
+
+    public string Describe()
+    {
+        var parts = new List<string>(3);
+        if (!string.IsNullOrEmpty(Role)) parts.Add($"role='{Role}'");
+        if (!string.IsNullOrEmpty(Name)) parts.Add($"name='{Name}'");
+        if (!string.IsNullOrEmpty(AutomationId)) parts.Add($"automationId='{AutomationId}'");
+        return "{" + string.Join(", ", parts) + "}";
+    }
+}
+
+public sealed class ElementBoundsDto
+{
+    [JsonPropertyName("x")] public int X { get; set; }
+    [JsonPropertyName("y")] public int Y { get; set; }
+    [JsonPropertyName("width")] public int Width { get; set; }
+    [JsonPropertyName("height")] public int Height { get; set; }
+}
+
+public sealed class ElementSummaryDto
+{
+    [JsonPropertyName("index")] public int? Index { get; set; }
+    [JsonPropertyName("role")] public string Role { get; set; } = "";
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("automationId")] public string AutomationId { get; set; } = "";
+    [JsonPropertyName("enabled")] public bool Enabled { get; set; }
+    [JsonPropertyName("focused")] public bool Focused { get; set; }
+    [JsonPropertyName("password")] public bool Password { get; set; }
+    [JsonPropertyName("offscreen")] public bool Offscreen { get; set; }
+    [JsonPropertyName("bounds")] public ElementBoundsDto Bounds { get; set; } = new();
+    [JsonPropertyName("actions")] public List<string> Actions { get; set; } = new();
+    [JsonPropertyName("value")] public string? Value { get; set; }
+}
+
+public sealed class ReadPixelsResult
+{
+    [JsonPropertyName("status")] public string Status { get; set; } = "ok";
+    [JsonPropertyName("windowId")] public long WindowId { get; set; }
+    [JsonPropertyName("colors")] public int[] Colors { get; set; } = Array.Empty<int>();
+    [JsonPropertyName("hexColors")] public string[] HexColors { get; set; } = Array.Empty<string>();
+    [JsonPropertyName("serial")] public long Serial { get; set; }
+    [JsonPropertyName("source")] public string Source { get; set; } = "";
+    [JsonPropertyName("screenshotId")] public string? ScreenshotId { get; set; }
+}
+
+public sealed class WaitForChangeResult
+{
+    [JsonPropertyName("status")] public string Status { get; set; } = "ok";
+    [JsonPropertyName("changed")] public bool Changed { get; set; }
+    [JsonPropertyName("resized")] public bool Resized { get; set; }
+    [JsonPropertyName("elapsedMs")] public long ElapsedMs { get; set; }
+    [JsonPropertyName("window")] public WindowInfo? Window { get; set; }
+    [JsonPropertyName("changedRegion")] public ElementBoundsDto? ChangedRegion { get; set; }
+    [JsonPropertyName("screenshot")] public ScreenshotInfo? Screenshot { get; set; }
+    [JsonPropertyName("screenCurtain")] public ScreenCurtainInfo? ScreenCurtain { get; set; }
+    [JsonPropertyName("warnings")] public List<string>? Warnings { get; set; }
+}
+
+public sealed class WaitForElementResult
+{
+    [JsonPropertyName("status")] public string Status { get; set; } = "ok";
+    [JsonPropertyName("matched")] public bool Matched { get; set; }
+    [JsonPropertyName("state")] public string State { get; set; } = "visible";
+    [JsonPropertyName("elapsedMs")] public long ElapsedMs { get; set; }
+    [JsonPropertyName("element")] public ElementSummaryDto? Element { get; set; }
+    [JsonPropertyName("truncated")] public bool Truncated { get; set; }
 }
 
 public sealed class WindowObservation

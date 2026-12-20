@@ -561,10 +561,63 @@ public class McpServerIntegrationTests
     }
 
     [Fact]
+    public async Task McpStructuredErrorContractAndExtendedWaitParametersWorkEndToEnd()
+    {
+        using var mcp = new McpProcessSession();
+
+        // 1. computer_click with both element_index and target returns structured INVALID_ARGUMENT
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":80,"method":"tools/call","params":{"name":"computer_click","arguments":{"window_id":1,"element_index":0,"target":{"name":"Save"}}}}""");
+        var r1 = await mcp.ReadJsonLineAsync(5000);
+        Assert.True(r1["result"]?["isError"]?.GetValue<bool>());
+        var p1 = JsonNode.Parse(r1["result"]?["content"]?[0]?["text"]?.GetValue<string>() ?? "{}")!.AsObject();
+        Assert.Equal("error", p1["status"]?.GetValue<string>());
+        Assert.Equal("INVALID_ARGUMENT", p1["code"]?.GetValue<string>());
+        Assert.Equal("click", p1["operation"]?.GetValue<string>());
+        Assert.Equal("none", p1["outcome"]?.GetValue<string>());
+
+        // 2. computer_wait with empty target returns structured INVALID_ARGUMENT
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":81,"method":"tools/call","params":{"name":"computer_wait","arguments":{"window_id":1,"target":{}}}}""");
+        var r2 = await mcp.ReadJsonLineAsync(5000);
+        Assert.True(r2["result"]?["isError"]?.GetValue<bool>());
+        var p2 = JsonNode.Parse(r2["result"]?["content"]?[0]?["text"]?.GetValue<string>() ?? "{}")!.AsObject();
+        Assert.Equal("INVALID_ARGUMENT", p2["code"]?.GetValue<string>());
+        Assert.Equal("none", p2["outcome"]?.GetValue<string>());
+
+        // 3. computer_wait with unknown after_screenshot_id returns structured STALE (or NO_WINDOW if window 1 invalid)
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":82,"method":"tools/call","params":{"name":"computer_wait","arguments":{"after_screenshot_id":"ss_missing_12345","timeout_ms":100}}}""");
+        var r3 = await mcp.ReadJsonLineAsync(5000);
+        Assert.True(r3["result"]?["isError"]?.GetValue<bool>());
+        var p3 = JsonNode.Parse(r3["result"]?["content"]?[0]?["text"]?.GetValue<string>() ?? "{}")!.AsObject();
+        Assert.False(string.IsNullOrWhiteSpace(p3["code"]?.GetValue<string>()));
+        Assert.Equal("none", p3["outcome"]?.GetValue<string>());
+
+        // 4. computer_wait with BOTH after_screenshot_id and target rejects cleanly with INVALID_ARGUMENT
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":83,"method":"tools/call","params":{"name":"computer_wait","arguments":{"after_screenshot_id":"ss_1","target":{"name":"OK"}}}}""");
+        var r4 = await mcp.ReadJsonLineAsync(5000);
+        Assert.True(r4["result"]?["isError"]?.GetValue<bool>());
+        var p4 = JsonNode.Parse(r4["result"]?["content"]?[0]?["text"]?.GetValue<string>() ?? "{}")!.AsObject();
+        Assert.Equal("INVALID_ARGUMENT", p4["code"]?.GetValue<string>());
+        Assert.Equal("none", p4["outcome"]?.GetValue<string>());
+
+        // 5. computer_js unhandled sky.* rejection preserves structured code/operation/outcome and hides worker.mjs stack
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":84,"method":"tools/call","params":{"name":"computer_js","arguments":{"code":"await sky.click({ window_id: 1, element_index: 0, target: { name: 'OK' } });"}}}""");
+        var r5 = await mcp.ReadJsonLineAsync(15000);
+        Assert.True(r5["result"]?["isError"]?.GetValue<bool>());
+        var p5 = JsonNode.Parse(r5["result"]?["content"]?[0]?["text"]?.GetValue<string>() ?? "{}")!.AsObject();
+        Assert.Equal("INVALID_ARGUMENT", p5["code"]?.GetValue<string>());
+        Assert.Equal("click", p5["operation"]?.GetValue<string>());
+        Assert.Equal("none", p5["outcome"]?.GetValue<string>());
+        Assert.DoesNotContain("worker.mjs", p5["message"]?.GetValue<string>() ?? "", StringComparison.OrdinalIgnoreCase);
+
+        Assert.Equal(0, await mcp.CloseStdinAndWaitForExitAsync(TimeSpan.FromSeconds(10)));
+    }
+
+    [Fact]
     public void ProgramParseArgsHandlesDoubleDashValuesAndInvariantCultureDoubles()
     {
-        var opts = Program.ParseArgs(new[] { "--text", "--foo", "--x", "12.5", "--y=34.75" });
+        var opts = Program.ParseArgs(new[] { "--text", "--foo", "--path", "--weird", "--x", "12.5", "--y=34.75" });
         Assert.Equal("--foo", opts["text"]);
+        Assert.Equal("--weird", opts["path"]);
         Assert.Equal(12.5, Program.GetNullableDoubleOpt(opts, "x"));
         Assert.Equal(34.75, Program.GetDoubleOpt(opts, "y", "from-y"));
     }

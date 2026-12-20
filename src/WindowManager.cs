@@ -531,11 +531,16 @@ public sealed class WindowManager
                     return true;
                 isSysOverlayCandidate = true;
             }
-            else if (isTool)
+            else if (SystemOverlayClasses.Contains(cls))
             {
                 if (!includeSystemOverlays)
                     return true;
                 isSysOverlayCandidate = true;
+            }
+            else if (isTool)
+            {
+                if (!includeSystemOverlays)
+                    return true;
             }
 
             string title = GetWindowTitle(hwnd);
@@ -570,8 +575,11 @@ public sealed class WindowManager
                 return true;
             }
 
-            if (isSysOverlayCandidate)
+            if (isSysOverlayCandidate ||
+                (!string.IsNullOrEmpty(exeNameForFilter) && SystemOverlayProcesses.Contains(exeNameForFilter)))
+            {
                 info.IsSystemOverlay = true;
+            }
 
             // When includeSystemOverlays=true and a tool window is not an actual system overlay or notification,
             // avoid flooding the list with hidden/background helper tool windows without titles.
@@ -1219,7 +1227,24 @@ public sealed class WindowManager
                 if (IsClickThroughOverlay(hwnd))
                     return true;
 
+                long candStyle = GetWindowLongPtr(hwnd, GWL_STYLE).ToInt64();
                 var b = GetVisibleBounds(hwnd);
+                if ((candStyle & WS_DISABLED) != 0)
+                {
+                    // Skip WS_DISABLED windows EXCEPT an active Sense Reader Screen Curtain which intentionally blocks clicks.
+                    GetWindowThreadProcessId(hwnd, out uint candPid);
+                    var (candExePath, _, _) = GetProcessMetadata((int)candPid);
+                    string candExe = string.IsNullOrEmpty(candExePath) ? "" : Path.GetFileName(candExePath);
+                    long candExStyle = GetWindowLongPtr(hwnd, GWL_EXSTYLE).ToInt64();
+                    var candMon = GetWindowMonitorRect(hwnd);
+                    var (candVirtW, candVirtH) = GetVirtualScreenSize();
+                    if (!IsScreenCurtainCandidate(candExe, b.Width, b.Height, candMon.Width, candMon.Height,
+                            false, candExStyle, candStyle, candVirtW, candVirtH))
+                    {
+                        return true;
+                    }
+                }
+
                 if (screenX >= b.Left && screenX < b.Right && screenY >= b.Top && screenY < b.Bottom)
                 {
                     resolved = hwnd;
@@ -1575,7 +1600,7 @@ public sealed class WindowManager
             foreach (string rawDir in pathEnv.Split(';', StringSplitOptions.RemoveEmptyEntries))
             {
                 string dir = rawDir.Trim().Trim('"');
-                if (dir.Length == 0 || IsUncOrDevicePath(dir)) continue;
+                if (dir.Length == 0 || !Path.IsPathRooted(dir) || IsUncOrDevicePath(dir)) continue;
                 searchDirs.Add(dir);
             }
         }

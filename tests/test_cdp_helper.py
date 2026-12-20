@@ -622,10 +622,16 @@ class ServerShimTests(unittest.TestCase):
             for bad_out in (
                 r"\\server\share\shot.png",
                 "//server/share/shot.png",
+                r"\/server/share/shot.png",
+                r"/\server\share\shot.png",
+                os.path.join(tmp, "shot.png:secret"),
+                os.path.join(tmp, "CON.png"),
+                os.path.join(tmp, "NUL.jpg"),
+                os.path.join(tmp, "COM1.jpeg"),
                 os.path.join(tmp, "evil.exe"),
                 tmp,
             ):
-                with self.assertRaises(ValueError):
+                with self.assertRaises(ValueError, msg=f"Expected rejection for {bad_out}"):
                     cdp_helper.validate_screenshot_out_path(bad_out)
 
     def test_snapshot_js_redacts_webkit_text_security_and_contenteditable_pin(self):
@@ -673,7 +679,7 @@ globalThis.window = { getComputedStyle: (el) => el._style };
 globalThis.location = { href: 'https://bank.example.kr/pin' };
 globalThis.document = {
     title: 'PIN',
-    body: { innerText: 'PIN' },
+    body: { innerText: 'PIN 입력 화면\n987654\n확인' },
     getElementById() { return null; },
     querySelectorAll(sel) { return sel === 'label[for]' ? [] : [cssPw, cePin]; }
 };
@@ -688,6 +694,8 @@ console.log(JSON.stringify(snapFn()));
         self.assertTrue(by_id["pin_box"]["isPassword"])
         self.assertEqual(by_id["pin_box"]["value"], "[REDACTED]")
         self.assertNotIn("987654", by_id["pin_box"]["label"])
+        self.assertNotIn("987654", data["text"])
+        self.assertIn("[REDACTED]", data["text"])
 
     def test_fetch_cdp_json_uses_no_proxy_opener_and_blocks_redirects(self):
         from unittest.mock import patch, MagicMock

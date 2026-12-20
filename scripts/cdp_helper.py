@@ -171,6 +171,66 @@ def validate_launch_url(url: str) -> str:
     return trimmed
 
 
+_WINDOWS_DOS_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+
+
+def _is_disallowed_windows_reparse_point(path: str) -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetFileAttributesW.argtypes = [wintypes.LPCWSTR]
+        kernel32.GetFileAttributesW.restype = wintypes.DWORD
+        attrs = kernel32.GetFileAttributesW(path)
+        INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
+        FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
+        if attrs == INVALID_FILE_ATTRIBUTES or (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0:
+            return False
+
+        class WIN32_FIND_DATAW(ctypes.Structure):
+            _fields_ = [
+                ("dwFileAttributes", wintypes.DWORD),
+                ("ftCreationTime", wintypes.FILETIME),
+                ("ftLastAccessTime", wintypes.FILETIME),
+                ("ftLastWriteTime", wintypes.FILETIME),
+                ("nFileSizeHigh", wintypes.DWORD),
+                ("nFileSizeLow", wintypes.DWORD),
+                ("dwReserved0", wintypes.DWORD),
+                ("dwReserved1", wintypes.DWORD),
+                ("cFileName", wintypes.WCHAR * 260),
+                ("cAlternateFileName", wintypes.WCHAR * 14),
+            ]
+
+        kernel32.FindFirstFileW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(WIN32_FIND_DATAW)]
+        kernel32.FindFirstFileW.restype = wintypes.HANDLE
+        kernel32.FindClose.argtypes = [wintypes.HANDLE]
+        kernel32.FindClose.restype = wintypes.BOOL
+
+        find_data = WIN32_FIND_DATAW()
+        clean = path.rstrip("\\/")
+        h = kernel32.FindFirstFileW(clean, ctypes.byref(find_data))
+        INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+        if h == INVALID_HANDLE_VALUE:
+            return True
+        try:
+            tag = int(find_data.dwReserved0) & 0xFFFFFFFF
+            # Allow OneDrive / Cloud Files placeholders while blocking symlinks and NTFS junctions.
+            if tag == 0x80000021 or (tag & 0xFFFF0FFF) == 0x9000001A:
+                return False
+            return True
+        finally:
+            kernel32.FindClose(h)
+    except Exception:
+        return False
+
+
 def validate_screenshot_out_path(path_str: str) -> str:
     if not isinstance(path_str, str) or not path_str.strip():
         raise ValueError("Invalid --out path: cannot be empty.")
@@ -180,10 +240,18 @@ def validate_screenshot_out_path(path_str: str) -> str:
     if (
         trimmed.startswith("\\\\")
         or trimmed.startswith("//")
+        or trimmed.startswith("\\/")
+        or trimmed.startswith("/\\")
         or trimmed.startswith("\\??\\")
         or trimmed.startswith("\\\\.\\")
     ):
         raise ValueError(f"Invalid --out path '{trimmed}': UNC and device paths are not allowed.")
+
+    if os.name == "nt":
+        # Block NTFS Alternate Data Streams (any colon after the drive letter prefix).
+        after_drive = trimmed[2:] if len(trimmed) >= 2 and trimmed[0].isalpha() and trimmed[1] == ":" else trimmed
+        if ":" in after_drive:
+            raise ValueError(f"Invalid --out path '{trimmed}': alternate data streams are not allowed.")
 
     abs_path = os.path.abspath(trimmed)
     ext = os.path.splitext(abs_path)[1].lower()
@@ -191,15 +259,24 @@ def validate_screenshot_out_path(path_str: str) -> str:
         raise ValueError(
             f"Invalid --out extension '{ext}': only '.png', '.jpg', and '.jpeg' are allowed."
         )
+
+    # Reject Windows DOS reserved device names (CON, PRN, AUX, NUL, COM1..9, LPT1..9) in any path segment.
+    for seg in abs_path.replace("/", "\\").split("\\"):
+        if not seg or (len(seg) == 2 and seg[1] == ":"):
+            continue
+        stem = seg.split(".", 1)[0].rstrip(" ").upper()
+        if stem in _WINDOWS_DOS_RESERVED_NAMES:
+            raise ValueError(f"Invalid --out path '{trimmed}': Windows reserved device name '{seg}' is not allowed.")
+
     if os.path.isdir(abs_path):
         raise ValueError(f"Invalid --out path '{abs_path}': target is an existing directory.")
-    if os.path.islink(abs_path):
-        raise ValueError(f"Invalid --out path '{abs_path}': symlinks are not allowed.")
+    if os.path.islink(abs_path) or _is_disallowed_windows_reparse_point(abs_path):
+        raise ValueError(f"Invalid --out path '{abs_path}': symlinks and junctions are not allowed.")
 
     cur_dir = os.path.dirname(abs_path)
     while cur_dir:
-        if os.path.islink(cur_dir):
-            raise ValueError(f"Invalid --out parent directory '{cur_dir}': symlinks are not allowed.")
+        if os.path.islink(cur_dir) or _is_disallowed_windows_reparse_point(cur_dir):
+            raise ValueError(f"Invalid --out parent directory '{cur_dir}': symlinks and junctions are not allowed.")
         parent = os.path.dirname(cur_dir)
         if parent == cur_dir:
             break
@@ -507,6 +584,8 @@ SNAPSHOT_FRAME_JS = """() => {
     const selector = 'a,button,input,textarea,select,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="checkbox"],[role="radio"],[role="switch"],[role="combobox"],[role="textbox"],[role="option"],[contenteditable="true"]';
     const nodes = document.querySelectorAll(selector);
     const els = [];
+    const sensitiveElements = typeof Set !== 'undefined' ? new Set() : null;
+    const sensitiveTextSnippets = [];
     let totalInteractive = 0;
 
     for (const el of nodes) {
@@ -523,6 +602,15 @@ SNAPSHOT_FRAME_JS = """() => {
             ? String((el.getAttribute && el.getAttribute('type')) || el.type || '').toLowerCase().trim()
             : '';
         const sensitive = isSensitiveField(el);
+        if (sensitive) {
+            if (sensitiveElements) sensitiveElements.add(el);
+            // Collect non-input sensitive element text (e.g. contenteditable PIN / webkit-text-security div)
+            // so document.body text extraction redacts it without ever touching input/textarea .value.
+            if (tag !== 'input' && tag !== 'textarea' && tag !== 'select') {
+                const sTxt = String(el.innerText || el.textContent || '').trim();
+                if (sTxt.length >= 2) sensitiveTextSnippets.push(sTxt);
+            }
+        }
 
         totalInteractive++;
         if (els.length >= MAX_INTERACTIVE) continue;
@@ -612,8 +700,63 @@ SNAPSHOT_FRAME_JS = """() => {
         els.push(item);
     }
 
-    const rawText = (document.body ? (document.body.innerText || document.body.textContent || '') : '')
-        .replace(/\\n{3,}/g, '\\n\\n');
+    const extractSafeBodyText = () => {
+        if (!document.body) return '';
+        if (typeof document.createTreeWalker === 'function' && typeof NodeFilter !== 'undefined') {
+            try {
+                const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+                const chunks = [];
+                const redactedParents = typeof Set !== 'undefined' ? new Set() : null;
+                let node;
+                while ((node = walker.nextNode())) {
+                    let anc = node.parentElement || node.parentNode;
+                    let skipHidden = false;
+                    let sensitiveAnc = null;
+                    while (anc && anc !== document.body) {
+                        const atag = (anc.tagName || '').toLowerCase();
+                        if (atag === 'script' || atag === 'style' || atag === 'noscript') {
+                            skipHidden = true;
+                            break;
+                        }
+                        if (typeof window !== 'undefined' && window.getComputedStyle) {
+                            const acs = window.getComputedStyle(anc);
+                            if (acs && (acs.display === 'none' || acs.visibility === 'hidden')) {
+                                skipHidden = true;
+                                break;
+                            }
+                        }
+                        if ((sensitiveElements && sensitiveElements.has(anc)) || isSensitiveField(anc)) {
+                            sensitiveAnc = anc;
+                            break;
+                        }
+                        anc = anc.parentElement || anc.parentNode;
+                    }
+                    if (skipHidden) continue;
+                    if (sensitiveAnc) {
+                        if (!redactedParents || !redactedParents.has(sensitiveAnc)) {
+                            if (redactedParents) redactedParents.add(sensitiveAnc);
+                            chunks.push('[REDACTED]');
+                        }
+                        continue;
+                    }
+                    const txt = String(node.nodeValue || '').trim();
+                    if (txt) chunks.push(txt);
+                }
+                return chunks.join('\\n');
+            } catch {}
+        }
+        return String(document.body.innerText || document.body.textContent || '');
+    };
+
+    let rawText = extractSafeBodyText().replace(/\\n{3,}/g, '\\n\\n');
+    if (sensitiveTextSnippets.length > 0 && rawText) {
+        sensitiveTextSnippets.sort((a, b) => b.length - a.length);
+        for (const snippet of sensitiveTextSnippets) {
+            if (rawText.includes(snippet)) {
+                rawText = rawText.split(snippet).join('[REDACTED]');
+            }
+        }
+    }
     const truncatedCount = Math.max(0, totalInteractive - els.length);
 
     return {

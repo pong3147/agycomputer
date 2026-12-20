@@ -393,9 +393,10 @@ internal static class Program
 
     private static readonly HashSet<string> ValueOptions = new(StringComparer.OrdinalIgnoreCase)
     {
-        "text", "title", "query", "value", "key", "keys", "url", "output", "out", "output-path",
+        "text", "title", "query", "value", "key", "keys", "url", "output", "out", "output-path", "path",
         "code", "region", "format", "action", "refresh", "method", "arguments", "args",
-        "ocr-lang", "screenshot-id", "button", "app", "id", "window-id", "pid", "ms", "timeout-ms",
+        "ocr-lang", "screenshot-id", "after-screenshot-id", "after-id", "state",
+        "button", "app", "id", "window-id", "pid", "ms", "timeout-ms",
         "x", "y", "from-x", "from-y", "to-x", "to-y", "dx", "dy", "scroll-x", "scroll-y",
         "max-width", "max-elements", "quality", "zoom", "repeat", "hold-ms", "duration-ms",
         "settle-ms", "steps", "clicks", "click-count", "element-index", "monitor", "monitor-index",

@@ -62,6 +62,7 @@ public sealed class SessionState : IDisposable
     private readonly LinkedList<string> _screenshotOrder = new();
     internal const int MaxCachedObservations = 30;
     internal const int MaxCachedScreenshots = 60;
+    internal const int MaxRetainedBaselineFrames = 8;
     private long _seq;
     private bool _disposed;
 
@@ -99,7 +100,9 @@ public sealed class SessionState : IDisposable
                 if (preserveExistingElements &&
                     obs.Elements.Count == 0 &&
                     _windowObservations.TryGetValue(obs.WindowId, out var existingEntry) &&
-                    existingEntry.Observation.Elements.Count > 0)
+                    existingEntry.Observation.Elements.Count > 0 &&
+                    existingEntry.Observation.Pid == obs.Pid &&
+                    string.Equals(existingEntry.Observation.ClassName, obs.ClassName, StringComparison.OrdinalIgnoreCase))
                 {
                     // Preserve existing UIA elements, their original CapturedAtUtc TTLs, and any active ElementLeases.
                     existingEntry.Observation.ScreenshotIds = new List<string>(obs.ScreenshotIds);
@@ -238,6 +241,29 @@ public sealed class SessionState : IDisposable
         }
     }
 
+    public int? TryFindCachedElementIndexByRuntimeId(long windowId, int pid, string className, int[]? runtimeId)
+    {
+        if (runtimeId == null || runtimeId.Length == 0)
+            return null;
+
+        lock (_lock)
+        {
+            if (!_windowObservations.TryGetValue(windowId, out var entry))
+                return null;
+            var obs = entry.Observation;
+            if (obs.Pid != pid || !string.Equals(obs.ClassName, className, StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            foreach (var kv in obs.Elements)
+            {
+                var cachedRid = kv.Value.RuntimeId;
+                if (cachedRid != null && cachedRid.Length == runtimeId.Length && cachedRid.AsSpan().SequenceEqual(runtimeId))
+                    return kv.Key;
+            }
+            return null;
+        }
+    }
+
     /// <summary>
     /// Evicts cached observations whose windows are no longer alive and releases their UIA COM RCWs.
     /// </summary>
@@ -351,7 +377,22 @@ public sealed class SessionState : IDisposable
             _screenshotOrder.RemoveFirst();
             if (_screenshots.Remove(oldestId, out var evicted))
             {
+                evicted.Screenshot.BaselineFrame = null;
                 CollectTempFileForDelete(evicted.Screenshot, filesToDelete);
+            }
+        }
+
+        // Bound in-memory uncompressed BGRA baseline frames to avoid unbounded RAM growth.
+        int retainedBaselines = 0;
+        for (var cur = _screenshotOrder.Last; cur != null; cur = cur.Previous)
+        {
+            if (_screenshots.TryGetValue(cur.Value, out var entry) && entry.Screenshot.BaselineFrame != null)
+            {
+                retainedBaselines++;
+                if (retainedBaselines > MaxRetainedBaselineFrames)
+                {
+                    entry.Screenshot.BaselineFrame = null;
+                }
             }
         }
     }
@@ -431,6 +472,7 @@ public sealed class SessionState : IDisposable
 
             foreach (var ssEntry in _screenshots.Values)
             {
+                ssEntry.Screenshot.BaselineFrame = null;
                 CollectTempFileForDelete(ssEntry.Screenshot, filesToDelete);
             }
             _screenshots.Clear();

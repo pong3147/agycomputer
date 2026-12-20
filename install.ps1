@@ -440,7 +440,7 @@ try {
         }
     }
 
-    # 6. Copy bundle directories & files cleanly without nesting (do not copy src/ at runtime)
+    # 6. Copy bundle directories & files cleanly without nesting (do not copy src/ or Python caches at runtime)
     foreach ($folder in @("assets", "docs", "repl", "rules", "scripts")) {
         $srcPath = Join-Path $RepoRoot $folder
         $dstPath = Join-Path $TargetDir $folder
@@ -449,6 +449,10 @@ try {
                 Remove-Item -LiteralPath $dstPath -Recurse -Force
             }
             Copy-Item -LiteralPath $srcPath -Destination $dstPath -Recurse -Force
+            Get-ChildItem -LiteralPath $dstPath -Directory -Filter "__pycache__" -Recurse -ErrorAction SilentlyContinue |
+                Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+            Get-ChildItem -LiteralPath $dstPath -File -Filter "*.pyc" -Recurse -ErrorAction SilentlyContinue |
+                Remove-Item -Force -ErrorAction SilentlyContinue
         }
     }
 

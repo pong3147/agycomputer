@@ -11,9 +11,13 @@ namespace ComputerUseServer;
 public sealed class JsEvalResult
 {
     public bool Ok { get; set; }
+    public bool Cancelled { get; set; }
     public string Output { get; set; } = "";
     public string? Value { get; set; }
     public string? Error { get; set; }
+    public string? ErrorCode { get; set; }
+    public string? ErrorOperation { get; set; }
+    public string? ErrorOutcome { get; set; }
     public List<string> ImagePaths { get; set; } = new();
     public bool OutputTruncated { get; set; }
     public bool ValueTruncated { get; set; }
@@ -31,6 +35,7 @@ public sealed class JsReplHost : IDisposable
     internal const long MaxEmitImageBytes = 10L * 1024 * 1024;
     internal const int MaxOutputCharsPerEval = 16_000;
     internal const int MaxReturnValueCharsPerEval = 12_000;
+    internal const int MaxReadPixelPoints = 4096;
     private const int MaxBufferedOutputChars = 256_000;
     private const int MaxStderrTailLines = 100;
     private const int MaxStderrLineChars = 2048;
@@ -627,7 +632,14 @@ public sealed class JsReplHost : IDisposable
             int bufferedWriteChars = 0;
             int droppedWriteChars = 0;
 
-            JsEvalResult BuildEvalResult(bool ok, string? rawValue, string? error)
+            JsEvalResult BuildEvalResult(
+                bool ok,
+                string? rawValue,
+                string? error,
+                bool cancelled = false,
+                string? errorCode = null,
+                string? errorOperation = null,
+                string? errorOutcome = null)
             {
                 string joined = string.Join("\n", outputs);
                 string cappedOutput = CapTextWithHeadTail(
@@ -664,9 +676,13 @@ public sealed class JsReplHost : IDisposable
                 return new JsEvalResult
                 {
                     Ok = ok,
+                    Cancelled = cancelled,
                     Output = cappedOutput,
                     Value = cappedValue,
                     Error = error,
+                    ErrorCode = errorCode,
+                    ErrorOperation = errorOperation,
+                    ErrorOutcome = errorOutcome,
                     ImagePaths = imagePaths,
                     OutputTruncated = outTrunc,
                     ValueTruncated = valTrunc,
@@ -674,7 +690,8 @@ public sealed class JsReplHost : IDisposable
                 };
             }
 
-            using var timeoutCts = new CancellationTokenSource(Math.Clamp(timeoutMs, 1000, 120000));
+            int clampedTimeoutMs = Math.Clamp(timeoutMs, 1000, 120000);
+            using var timeoutCts = new CancellationTokenSource(clampedTimeoutMs);
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token, ct);
             using var rpcCts = CancellationTokenSource.CreateLinkedTokenSource(linkedCts.Token);
 
@@ -692,12 +709,17 @@ public sealed class JsReplHost : IDisposable
             catch (OperationCanceledException)
             {
                 Reset();
+                bool userCancelled = ct.IsCancellationRequested;
                 return BuildEvalResult(
                     ok: false,
                     rawValue: null,
-                    error: ct.IsCancellationRequested
+                    error: userCancelled
                         ? "JS cell cancelled while sending eval request. Worker was reset cleanly."
-                        : $"JS cell timed out after {timeoutMs}ms while sending eval request. Worker was reset cleanly.");
+                        : $"JS cell timed out after {clampedTimeoutMs}ms while sending eval request. Worker was reset cleanly.",
+                    cancelled: userCancelled,
+                    errorCode: userCancelled ? ComputerUseErrorCodes.Interrupted : ComputerUseErrorCodes.Timeout,
+                    errorOperation: "computer_js",
+                    errorOutcome: "unknown");
             }
             catch (Exception ex) when (ex is IOException or ObjectDisposedException)
             {
@@ -732,12 +754,17 @@ public sealed class JsReplHost : IDisposable
                         Reset();
                         if (Volatile.Read(ref rpcFatalError) != null)
                             return BuildEvalResult(ok: false, rawValue: null, error: rpcFatalError);
+                        bool userCancelled = ct.IsCancellationRequested;
                         return BuildEvalResult(
                             ok: false,
                             rawValue: null,
-                            error: ct.IsCancellationRequested
+                            error: userCancelled
                                 ? "JS cell cancelled. Worker was reset cleanly."
-                                : $"JS cell timed out after {timeoutMs}ms. Worker was reset cleanly.");
+                                : $"JS cell timed out after {clampedTimeoutMs}ms. Worker was reset cleanly.",
+                            cancelled: userCancelled,
+                            errorCode: userCancelled ? ComputerUseErrorCodes.Interrupted : ComputerUseErrorCodes.Timeout,
+                            errorOperation: "computer_js",
+                            errorOutcome: "unknown");
                     }
                     catch (Exception ex) when (ex is IOException or ObjectDisposedException)
                     {
@@ -874,7 +901,10 @@ public sealed class JsReplHost : IDisposable
                         var result = BuildEvalResult(
                             ok: ok,
                             rawValue: TryGetString(msgObj, "value"),
-                            error: TryGetString(msgObj, "error"));
+                            error: TryGetString(msgObj, "error"),
+                            errorCode: TryGetString(msgObj, "errorCode"),
+                            errorOperation: TryGetString(msgObj, "errorOperation"),
+                            errorOutcome: TryGetString(msgObj, "errorOutcome"));
                         if (fatal)
                         {
                             Reset();
@@ -1168,8 +1198,10 @@ public sealed class JsReplHost : IDisposable
     {
         if (path.StartsWith(@"\\", StringComparison.Ordinal) ||
             path.StartsWith("//", StringComparison.Ordinal) ||
-            path.StartsWith(@"\?", StringComparison.Ordinal) ||
-            path.StartsWith(@"\.", StringComparison.Ordinal))
+            path.StartsWith(@"\/", StringComparison.Ordinal) ||
+            path.StartsWith(@"/\", StringComparison.Ordinal) ||
+            path.StartsWith(@"\\?\", StringComparison.Ordinal) ||
+            path.StartsWith(@"\\.\", StringComparison.Ordinal))
         {
             return true;
         }
@@ -1225,14 +1257,23 @@ public sealed class JsReplHost : IDisposable
         }
     }
 
-    private async Task SendRpcErrorAsync(int reqId, string errorMessage, CancellationToken ct)
+    private async Task SendRpcErrorAsync(
+        int reqId,
+        string errorMessage,
+        CancellationToken ct,
+        string code = ComputerUseErrorCodes.NativeError,
+        string operation = "unknown",
+        string outcome = "none")
     {
         var reply = new JsonObject
         {
             ["type"] = "rpc_result",
             ["reqId"] = reqId,
             ["ok"] = false,
-            ["error"] = errorMessage
+            ["error"] = errorMessage,
+            ["code"] = code,
+            ["operation"] = operation,
+            ["outcome"] = outcome
         };
         await WriteStdinLineAsync(reply.ToJsonString(JsonOpts), ct).ConfigureAwait(false);
     }
@@ -1258,12 +1299,16 @@ public sealed class JsReplHost : IDisposable
         }
         catch (Exception ex)
         {
+            var errInfo = ComputerUseErrorClassifier.Classify(ex, method);
             reply = new JsonObject
             {
                 ["type"] = "rpc_result",
                 ["reqId"] = reqId,
                 ["ok"] = false,
-                ["error"] = ex.Message
+                ["error"] = errInfo.Message,
+                ["code"] = errInfo.Code,
+                ["operation"] = errInfo.Operation,
+                ["outcome"] = errInfo.Outcome
             };
         }
 
@@ -1313,7 +1358,8 @@ public sealed class JsReplHost : IDisposable
                     quality: Int(args, "quality", 85),
                     ct: ct,
                     ocrLanguage: Str(args, "ocr_lang"),
-                    includeBounds: Bool(args, "include_bounds", false)).ConfigureAwait(false);
+                    includeBounds: Bool(args, "include_bounds", false),
+                    cropRegion: ParsePixelRect(args, "region")).ConfigureAwait(false);
                 RecordScreenshots(stateRes.Screenshots);
                 return stateRes;
             }
@@ -1352,7 +1398,8 @@ public sealed class JsReplHost : IDisposable
                     refresh: Str(args, "refresh") ?? "none",
                     settleMs: Int(args, "settle_ms", 180),
                     ct: ct,
-                    restoreFocus: Bool(args, "restore_focus", false)).ConfigureAwait(false);
+                    restoreFocus: Bool(args, "restore_focus", false),
+                    target: ParseTargetSelector(args, "target")).ConfigureAwait(false);
                 RecordScreenshots(actionRes.RefreshedState?.Screenshots);
                 return actionRes;
             }
@@ -1360,10 +1407,11 @@ public sealed class JsReplHost : IDisposable
             case "set_value":
             {
                 var actionRes = await _svc.SetValueAsync(
-                    ReqLong(args, "window_id"), ReqInt(args, "element_index"), ReqStr(args, "value"),
+                    ReqLong(args, "window_id"), NullInt(args, "element_index"), ReqStr(args, "value"),
                     Str(args, "refresh") ?? "none", Int(args, "settle_ms", 180), ct,
                     sensitive: Bool(args, "sensitive", false),
-                    restoreFocus: Bool(args, "restore_focus", false)).ConfigureAwait(false);
+                    restoreFocus: Bool(args, "restore_focus", false),
+                    target: ParseTargetSelector(args, "target")).ConfigureAwait(false);
                 RecordScreenshots(actionRes.RefreshedState?.Screenshots);
                 return actionRes;
             }
@@ -1442,8 +1490,9 @@ public sealed class JsReplHost : IDisposable
             case "secondary_action":
             {
                 var actionRes = await _svc.PerformSecondaryActionAsync(
-                    ReqLong(args, "window_id"), ReqInt(args, "element_index"), ReqStr(args, "action"),
-                    Str(args, "refresh") ?? "none", Int(args, "settle_ms", 180), ct).ConfigureAwait(false);
+                    ReqLong(args, "window_id"), NullInt(args, "element_index"), ReqStr(args, "action"),
+                    Str(args, "refresh") ?? "none", Int(args, "settle_ms", 180), ct,
+                    target: ParseTargetSelector(args, "target")).ConfigureAwait(false);
                 RecordScreenshots(actionRes.RefreshedState?.Screenshots);
                 return actionRes;
             }
@@ -1466,7 +1515,8 @@ public sealed class JsReplHost : IDisposable
                     _svc.State, NullInt(args, "monitor_index"),
                     Bool(args, "grid", false), Bool(args, "cursor", true),
                     Int(args, "max_width", ScreenCapture.DefaultDesktopMaxWidth), Str(args, "output_path"),
-                    Str(args, "format"), Int(args, "quality", 85));
+                    Str(args, "format"), Int(args, "quality", 85),
+                    screenCurtainActive: curtain != null);
                 RecordScreenshotInfo(shot);
                 string? warning = curtain != null
                     ? $"{curtain.Provider} Screen Curtain ({curtain.Process}) is active, so full-desktop capture sees the black privacy curtain. Use computer_get_window_state to inspect individual windows privately without disabling Screen Curtain."
@@ -1491,6 +1541,79 @@ public sealed class JsReplHost : IDisposable
                     mouseButtonsReleased = mouseReleased,
                     releasedCommonModifiers = commonMods
                 };
+            }
+
+            case "read_pixels":
+            {
+                var points = ParsePixelPoints(args, "points");
+                return await _svc.ReadPixelsAsync(
+                    windowId: NullLong(args, "window_id"),
+                    points: points,
+                    screenshotId: Str(args, "screenshot_id"),
+                    afterSerial: NullLong(args, "after_serial") ?? 0,
+                    waitMs: Int(args, "wait_ms", 0),
+                    preferWgc: Bool(args, "prefer_wgc", true),
+                    ct: ct).ConfigureAwait(false);
+            }
+
+            case "wait_for":
+            {
+                var target = ParseTargetSelector(args, "target")
+                    ?? throw new ComputerUseException(ComputerUseErrorCodes.InvalidArgument, "wait_for", "none", "Missing required 'target' selector.");
+                return await _svc.WaitForElementAsync(
+                    windowId: NullLong(args, "window_id"),
+                    target: target,
+                    state: Str(args, "state") ?? "visible",
+                    timeoutMs: Int(args, "timeout_ms", 5000),
+                    throwOnTimeout: Bool(args, "throw_on_timeout", true),
+                    ct: ct).ConfigureAwait(false);
+            }
+
+            case "wait_for_change":
+            {
+                string afterId = Str(args, "after_screenshot_id") ?? Str(args, "after_id")
+                    ?? throw new ComputerUseException(ComputerUseErrorCodes.InvalidArgument, "wait_for_change", "none", "Missing required 'after_id' or 'after_screenshot_id'.");
+
+                string? regionPreset = null;
+                double? rx = NullDbl(args, "x");
+                double? ry = NullDbl(args, "y");
+                double? rw = NullDbl(args, "width");
+                double? rh = NullDbl(args, "height");
+                if (args.TryGetPropertyValue("region", out var regionNode) && regionNode != null)
+                {
+                    if (regionNode is JsonValue rv && rv.TryGetValue<string>(out var rStr))
+                    {
+                        regionPreset = rStr;
+                    }
+                    else if (regionNode is JsonObject ro)
+                    {
+                        rx = ReqDbl(ro, "x");
+                        ry = ReqDbl(ro, "y");
+                        rw = ReqDbl(ro, "width");
+                        rh = ReqDbl(ro, "height");
+                    }
+                    else
+                    {
+                        throw new ArgumentException("Parameter 'region' must be a preset string or {x, y, width, height} object.");
+                    }
+                }
+
+                var changeRes = await _svc.WaitForChangeAsync(
+                    windowId: NullLong(args, "window_id"),
+                    afterScreenshotId: afterId,
+                    region: regionPreset,
+                    x: rx,
+                    y: ry,
+                    width: rw,
+                    height: rh,
+                    timeoutMs: Int(args, "timeout_ms", 5000),
+                    preferWgc: Bool(args, "prefer_wgc", true),
+                    format: Str(args, "format"),
+                    quality: Int(args, "quality", 85),
+                    throwOnTimeout: Bool(args, "throw_on_timeout", true),
+                    ct: ct).ConfigureAwait(false);
+                RecordScreenshotInfo(changeRes.Screenshot);
+                return changeRes;
             }
 
             case "wait":
@@ -1680,6 +1803,65 @@ public sealed class JsReplHost : IDisposable
             if (val.TryGetValue<int>(out var i)) return i;
         }
         throw new ArgumentException($"Parameter '{k}' must be a finite number.");
+    }
+
+    private static UiaTargetSelector? ParseTargetSelector(JsonObject o, string k)
+    {
+        if (!o.TryGetPropertyValue(k, out var node) || node == null) return null;
+        if (node is not JsonObject to)
+            throw new ArgumentException($"Parameter '{k}' must be an object with name, role, or automationId.");
+
+        string? name = Str(to, "name");
+        string? role = Str(to, "role");
+        string? autoId = Str(to, "automationId") ?? Str(to, "automation_id");
+
+        if (name != null && name.Length == 0)
+            throw new ArgumentException("target.name must not be empty.");
+        if (role != null && string.IsNullOrWhiteSpace(role))
+            throw new ArgumentException("target.role must not be empty.");
+        if (autoId != null && autoId.Length == 0)
+            throw new ArgumentException("target.automationId must not be empty.");
+
+        var selector = new UiaTargetSelector { Name = name, Role = role, AutomationId = autoId };
+        if (!selector.HasAnyCriterion)
+            throw new ArgumentException("target must specify at least one of name, role, or automationId.");
+        return selector;
+    }
+
+    private static PixelRect? ParsePixelRect(JsonObject o, string k)
+    {
+        if (!o.TryGetPropertyValue(k, out var node) || node == null) return null;
+        if (node is not JsonObject ro)
+            throw new ArgumentException($"Parameter '{k}' must be an object {{x, y, width, height}}.");
+
+        int x = ReqInt(ro, "x");
+        int y = ReqInt(ro, "y");
+        int w = ReqInt(ro, "width");
+        int h = ReqInt(ro, "height");
+        if (x < 0 || y < 0 || w <= 0 || h <= 0)
+            throw new ArgumentException($"Parameter '{k}' requires x >= 0, y >= 0, width > 0, and height > 0.");
+        return new PixelRect(x, y, w, h);
+    }
+
+    internal static List<PixelPoint> ParsePixelPoints(JsonObject o, string k)
+    {
+        if (!o.TryGetPropertyValue(k, out var node) || node is not JsonArray arr || arr.Count == 0)
+            throw new ArgumentException($"Parameter '{k}' must be a non-empty array of {{x, y}} objects.");
+        if (arr.Count > MaxReadPixelPoints)
+            throw new ArgumentException($"Parameter '{k}' contains {arr.Count} points, exceeding maximum allowed ({MaxReadPixelPoints}).");
+
+        var list = new List<PixelPoint>(arr.Count);
+        foreach (var item in arr)
+        {
+            if (item is not JsonObject po)
+                throw new ArgumentException($"Each item in '{k}' must be an object {{x, y}}.");
+            int x = ReqInt(po, "x");
+            int y = ReqInt(po, "y");
+            if (x < 0 || y < 0)
+                throw new ArgumentException($"Pixel coordinates in '{k}' must be non-negative integers.");
+            list.Add(new PixelPoint(x, y));
+        }
+        return list;
     }
 
     private static List<string>? StrList(JsonObject o, string k)
