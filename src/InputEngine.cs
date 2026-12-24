@@ -321,7 +321,7 @@ public sealed class InputEngine : IDisposable
 
     /// <summary>
     /// Releases all currently tracked held keys and mouse buttons (and optionally standard Ctrl/Shift/Alt modifiers).
-    /// Safe to call from ProcessExit, Dispose, emergency error handlers, or the computer_release_all_inputs MCP tool.
+    /// Safe to call from ProcessExit, Dispose, emergency error handlers, or the computer_release_inputs MCP tool.
     /// </summary>
     public (int KeysReleased, int MouseButtonsReleased) ReleaseAllHeldInputs(bool releaseCommonModifiers = false)
     {

@@ -168,6 +168,9 @@ public sealed class CachedScreenshot
     public DateTime CapturedAtUtc { get; set; } = DateTime.UtcNow;
     public string CaptureMethod { get; set; } = "";
     [JsonIgnore] public BgraFrame? BaselineFrame { get; set; }
+    [JsonIgnore] public byte[]? EncodedBytes { get; set; }
+    [JsonIgnore] public string? PendingFilePath { get; set; }
+    [JsonIgnore] public string MimeType { get; set; } = "image/png";
 
     public (int ScreenX, int ScreenY) ToScreenPoint(double imgX, double imgY)
     {

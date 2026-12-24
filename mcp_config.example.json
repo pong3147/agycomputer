@@ -4,7 +4,12 @@
       "command": "<PLUGIN_DIR>/bin/ComputerUseServer.exe",
       "args": [
         "--mcp"
-      ]
+      ],
+      "tools": {
+        "computer_js": { "eager": true },
+        "computer_get_window_state": { "eager": true },
+        "computer_wait": { "eager": true }
+      }
     }
   }
 }

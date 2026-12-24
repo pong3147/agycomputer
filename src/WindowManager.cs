@@ -939,7 +939,53 @@ public sealed class WindowManager
         return interW >= targetMon.Width * 0.85 && interH >= targetMon.Height * 0.85;
     }
 
+    private const long ScreenCurtainCacheTtlMs = 1500;
+    private readonly object _curtainCacheLock = new();
+    private readonly Dictionary<long, (long TimestampTicks, ScreenCurtainInfo? Info)> _curtainCache = new();
+
+    internal void InvalidateScreenCurtainCache()
+    {
+        lock (_curtainCacheLock)
+        {
+            _curtainCache.Clear();
+        }
+    }
+
     public ScreenCurtainInfo? DetectScreenCurtain(long? targetWindowId = null)
+    {
+        long cacheKey = targetWindowId.GetValueOrDefault(0);
+        long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        lock (_curtainCacheLock)
+        {
+            if (_curtainCache.TryGetValue(cacheKey, out var cached))
+            {
+                double elapsedMs = (nowTicks - cached.TimestampTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                if (elapsedMs >= 0 && elapsedMs < ScreenCurtainCacheTtlMs)
+                {
+                    if (cached.Info == null || cached.Info.WindowId == 0)
+                        return cached.Info;
+
+                    // O(1) liveness check for SenseReader curtain window so turning it off invalidates immediately.
+                    IntPtr curtainHwnd = new(cached.Info.WindowId);
+                    if (IsWindow(curtainHwnd) && IsWindowVisible(curtainHwnd) && !IsIconic(curtainHwnd))
+                        return cached.Info;
+
+                    _curtainCache.Remove(cacheKey);
+                }
+            }
+        }
+
+        ScreenCurtainInfo? detected = DetectScreenCurtainUncached(targetWindowId);
+        lock (_curtainCacheLock)
+        {
+            if (_curtainCache.Count >= 16)
+                _curtainCache.Clear();
+            _curtainCache[cacheKey] = (System.Diagnostics.Stopwatch.GetTimestamp(), detected);
+        }
+        return detected;
+    }
+
+    private ScreenCurtainInfo? DetectScreenCurtainUncached(long? targetWindowId = null)
     {
         var (virtW, virtH) = GetVirtualScreenSize();
         RECT? targetMonRect = null;

@@ -739,6 +739,7 @@ public sealed class ScreenCapture : IDisposable
     private sealed class RawCaptureResult
     {
         public Bitmap? Bitmap { get; init; }
+        public BgraFrame? BgraFrame { get; init; }
         public RECT OriginRect { get; init; }
         public RECT VisibleBounds { get; init; }
         public string Method { get; init; } = "none";
@@ -835,66 +836,52 @@ public sealed class ScreenCapture : IDisposable
         int cropW = Math.Clamp(extRect.Width, 1, winRect.Width - cropX);
         int cropH = Math.Clamp(extRect.Height, 1, winRect.Height - cropY);
 
-        ScreenCurtainInfo? curtainInfo = screenCurtainActive == false ? null : _windowManager.DetectScreenCurtain(hwnd.ToInt64());
+        ScreenCurtainInfo? curtainInfo = screenCurtainActive.HasValue ? null : _windowManager.DetectScreenCurtain(hwnd.ToInt64());
         bool curtainOn = screenCurtainActive ?? (curtainInfo != null);
 
         Bitmap? uniformWgcFallback = null;
+        BgraFrame? uniformWgcFrame = null;
         RECT uniformWgcOrigin = extRect;
         Bitmap? uniformPwFallback = null;
 
         // Tier 1: Windows.Graphics.Capture (WGC)
         if (preferWgc && _wgc.IsSupported)
         {
-            Bitmap? wgcBmp = await _wgc.TryCaptureWindowAsync(hwnd, ct: ct).ConfigureAwait(false);
-            if (wgcBmp != null)
+            var captured = await _wgc.TryCaptureWindowBgraAsync(hwnd, region: null, afterSerial: 0, ct: ct).ConfigureAwait(false);
+            if (captured.HasValue)
             {
-                var (cropRect, originRect) = ComputeWgcCropAndPhysicalOrigin(wgcBmp.Size, winRect, extRect);
-                Bitmap candidate = wgcBmp;
+                BgraFrame wgcFrame = captured.Value.Frame;
+                var (cropRect, originRect) = ComputeWgcCropAndPhysicalOrigin(
+                    new Size(wgcFrame.Width, wgcFrame.Height), winRect, extRect);
                 if (cropRect.HasValue)
                 {
-                    try
-                    {
-                        candidate = wgcBmp.Clone(cropRect.Value, PixelFormat.Format32bppArgb);
-                    }
-                    finally
-                    {
-                        wgcBmp.Dispose();
-                    }
+                    wgcFrame = CropBgraFrame(wgcFrame, cropRect.Value);
                 }
 
-                try
+                var analysis = AnalyzeBgraFrameBlank(wgcFrame);
+                if (!analysis.IsAllTransparent && !analysis.IsUniformColor)
                 {
-                    var analysis = AnalyzeBitmapBlank(candidate);
-                    if (!analysis.IsAllTransparent && !analysis.IsUniformColor)
+                    Bitmap candidate = wgcFrame.ToBitmap();
+                    return new RawCaptureResult
                     {
-                        return new RawCaptureResult
-                        {
-                            Bitmap = candidate,
-                            OriginRect = originRect,
-                            VisibleBounds = extRect,
-                            Method = "wgc",
-                            ScreenCurtainActive = curtainOn,
-                            ScreenCurtain = curtainInfo,
-                            Warnings = warnings
-                        };
-                    }
-
-                    if (!analysis.IsAllTransparent)
-                    {
-                        // Could be a genuinely dark loading screen or solid blank canvas; keep as fallback
-                        // while trying PrintWindow, and NEVER let an occluded front window overwrite it.
-                        uniformWgcFallback = candidate;
-                        uniformWgcOrigin = originRect;
-                    }
-                    else
-                    {
-                        candidate.Dispose();
-                    }
+                        Bitmap = candidate,
+                        BgraFrame = wgcFrame,
+                        OriginRect = originRect,
+                        VisibleBounds = extRect,
+                        Method = "wgc",
+                        ScreenCurtainActive = curtainOn,
+                        ScreenCurtain = curtainInfo,
+                        Warnings = warnings
+                    };
                 }
-                catch
+
+                if (!analysis.IsAllTransparent)
                 {
-                    candidate.Dispose();
-                    throw;
+                    // Could be a genuinely dark loading screen or solid blank canvas; keep as fallback
+                    // while trying PrintWindow, and NEVER let an occluded front window overwrite it.
+                    uniformWgcFallback = wgcFrame.ToBitmap();
+                    uniformWgcFrame = wgcFrame;
+                    uniformWgcOrigin = originRect;
                 }
             }
         }
@@ -1005,6 +992,7 @@ public sealed class ScreenCapture : IDisposable
                 return new RawCaptureResult
                 {
                     Bitmap = uniformWgcFallback,
+                    BgraFrame = uniformWgcFrame,
                     OriginRect = uniformWgcOrigin,
                     VisibleBounds = extRect,
                     Method = "wgc",
@@ -1051,6 +1039,7 @@ public sealed class ScreenCapture : IDisposable
             return new RawCaptureResult
             {
                 Bitmap = uniformWgcFallback,
+                BgraFrame = uniformWgcFrame,
                 OriginRect = uniformWgcOrigin,
                 VisibleBounds = extRect,
                 Method = "wgc",
@@ -1128,6 +1117,7 @@ public sealed class ScreenCapture : IDisposable
                         return new RawCaptureResult
                         {
                             Bitmap = uniformWgcFallback,
+                            BgraFrame = uniformWgcFrame,
                             OriginRect = uniformWgcOrigin,
                             VisibleBounds = extRect,
                             Method = "wgc",
@@ -1189,6 +1179,7 @@ public sealed class ScreenCapture : IDisposable
                 return new RawCaptureResult
                 {
                     Bitmap = uniformWgcFallback,
+                    BgraFrame = uniformWgcFrame,
                     OriginRect = uniformWgcOrigin,
                     VisibleBounds = extRect,
                     Method = "wgc",
@@ -1240,7 +1231,8 @@ public sealed class ScreenCapture : IDisposable
         bool? isOccluded = null,
         bool? screenCurtainActive = null,
         bool allowOccludedScreenFallback = false,
-        PixelRect? cropRegion = null)
+        PixelRect? cropRegion = null,
+        bool persistToDisk = true)
     {
         // Validate output_path and format early before spending time on capture.
         string? resolvedOutputPath = null;
@@ -1268,7 +1260,7 @@ public sealed class ScreenCapture : IDisposable
         Bitmap cropped = raw.Bitmap;
         try
         {
-            BgraFrame? baselineFrame = !isPopup ? BgraFrame.FromBitmap(cropped) : null;
+            BgraFrame? baselineFrame = !isPopup ? (raw.BgraFrame ?? BgraFrame.FromBitmap(cropped)) : null;
 
             int originX = raw.OriginRect.Left;
             int originY = raw.OriginRect.Top;
@@ -1295,7 +1287,9 @@ public sealed class ScreenCapture : IDisposable
                 int bw = Math.Clamp((int)Math.Round(cr.Width / fullScaleX), 1, cropped.Width - bx);
                 int bh = Math.Clamp((int)Math.Round(cr.Height / fullScaleY), 1, cropped.Height - by);
 
-                var sub = cropped.Clone(new Rectangle(bx, by, bw, bh), PixelFormat.Format32bppArgb);
+                var sub = raw.BgraFrame != null
+                    ? raw.BgraFrame.ToBitmap(new PixelRect(bx, by, bw, bh))
+                    : cropped.Clone(new Rectangle(bx, by, bw, bh), PixelFormat.Format32bppArgb);
                 cropped.Dispose();
                 cropped = sub;
 
@@ -1339,7 +1333,8 @@ public sealed class ScreenCapture : IDisposable
                 preserveLosslessForOcr, preAnnotateLosslessPng,
                 raw.OccludedFallback, raw.ScreenCurtainActive, raw.Warnings,
                 windowOriginX: raw.VisibleBounds.Left, windowOriginY: raw.VisibleBounds.Top,
-                baselineFrame: baselineFrame);
+                baselineFrame: baselineFrame,
+                persistToDisk: persistToDisk);
         }
         finally
         {
@@ -1388,7 +1383,8 @@ public sealed class ScreenCapture : IDisposable
         string? ocrLanguage = null,
         bool? isOccluded = null,
         bool? screenCurtainActive = null,
-        bool allowOccludedScreenFallback = false)
+        bool allowOccludedScreenFallback = false,
+        bool persistToDisk = true)
     {
         string resolvedFormat = NormalizeImageFormat(format);
 
@@ -1419,7 +1415,9 @@ public sealed class ScreenCapture : IDisposable
 
             var (rx, ry, rw, rh, label) = ResolveRegionRect(fw, fh, regionPreset, x, y, width, height, fullScaleX, fullScaleY);
 
-            using var regionBmp = fullBmp.Clone(new Rectangle(rx, ry, rw, rh), PixelFormat.Format32bppArgb);
+            using var regionBmp = raw.BgraFrame != null
+                ? raw.BgraFrame.ToBitmap(new PixelRect(rx, ry, rw, rh))
+                : fullBmp.Clone(new Rectangle(rx, ry, rw, rh), PixelFormat.Format32bppArgb);
 
             var (targetW, targetH) = ComputeRegionTargetSize(rw, rh, zoom, MaxRegionDimension);
             Bitmap outputBmp = (targetW != rw || targetH != rh)
@@ -1440,7 +1438,7 @@ public sealed class ScreenCapture : IDisposable
                         "Screen Curtain is active; region was captured privately via WGC/PrintWindow without disabling Screen Curtain.");
                 }
 
-                var baselineFrame = BgraFrame.FromBitmap(fullBmp);
+                var baselineFrame = raw.BgraFrame ?? BgraFrame.FromBitmap(fullBmp);
 
                 var (info, cached) = SaveAndRegister(
                     outputBmp, state, win.Id, originX, originY, regionPhysW, regionPhysH,
@@ -1451,7 +1449,8 @@ public sealed class ScreenCapture : IDisposable
                     occludedFallback: raw.OccludedFallback, screenCurtainActive: raw.ScreenCurtainActive,
                     warnings: warnings,
                     windowOriginX: raw.VisibleBounds.Left, windowOriginY: raw.VisibleBounds.Top,
-                    baselineFrame: baselineFrame);
+                    baselineFrame: baselineFrame,
+                    persistToDisk: persistToDisk);
 
                 state.RegisterScreenshot(cached);
 
@@ -1639,7 +1638,7 @@ public sealed class ScreenCapture : IDisposable
                 $"Desktop capture dimensions are invalid ({capW}x{capH}). Ensure a display is attached and the Windows desktop is unlocked.");
         }
 
-        var curtain = screenCurtainActive == false ? null : _windowManager.DetectScreenCurtain();
+        var curtain = screenCurtainActive.HasValue ? null : _windowManager.DetectScreenCurtain();
         bool curtainOn = screenCurtainActive ?? (curtain != null);
         var warnings = new List<string>();
         if (curtainOn)
@@ -2378,7 +2377,8 @@ public sealed class ScreenCapture : IDisposable
         List<string>? warnings,
         int? windowOriginX = null,
         int? windowOriginY = null,
-        BgraFrame? baselineFrame = null)
+        BgraFrame? baselineFrame = null,
+        bool persistToDisk = true)
     {
         double scaleX = physW / (double)bmp.Width;
         double scaleY = physH / (double)bmp.Height;
@@ -2402,40 +2402,47 @@ public sealed class ScreenCapture : IDisposable
         string savePath = isTempFile
             ? Path.Combine(TempDir, $"{ssId}{ext}")
             : resolvedOutputPath!;
+        bool shouldWriteDisk = !isTempFile || persistToDisk;
 
-        string? dir = Path.GetDirectoryName(savePath);
-        if (!isTempFile)
+        if (shouldWriteDisk)
         {
-            // Re-validate immediately before directory creation and write to narrow TOCTOU window.
-            if (IsForbiddenReparsePoint(savePath))
-                throw new InvalidOperationException("output_path became a symlink, junction, or forbidden reparse point before write.");
-            string? checkDir = dir;
-            while (!string.IsNullOrEmpty(checkDir))
+            string? dir = Path.GetDirectoryName(savePath);
+            if (!isTempFile)
             {
-                if (IsForbiddenReparsePoint(checkDir))
-                    throw new InvalidOperationException($"output_path ancestor '{checkDir}' became a forbidden reparse point before write.");
-                string? parent = Path.GetDirectoryName(checkDir);
-                if (string.Equals(parent, checkDir, StringComparison.OrdinalIgnoreCase))
-                    break;
-                checkDir = parent;
+                // Re-validate immediately before directory creation and write to narrow TOCTOU window.
+                if (IsForbiddenReparsePoint(savePath))
+                    throw new InvalidOperationException("output_path became a symlink, junction, or forbidden reparse point before write.");
+                string? checkDir = dir;
+                while (!string.IsNullOrEmpty(checkDir))
+                {
+                    if (IsForbiddenReparsePoint(checkDir))
+                        throw new InvalidOperationException($"output_path ancestor '{checkDir}' became a forbidden reparse point before write.");
+                    string? parent = Path.GetDirectoryName(checkDir);
+                    if (string.Equals(parent, checkDir, StringComparison.OrdinalIgnoreCase))
+                        break;
+                    checkDir = parent;
+                }
             }
-        }
-        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-        if (!isTempFile && IsForbiddenReparsePoint(savePath))
-            throw new InvalidOperationException("output_path became a symlink, junction, or forbidden reparse point before write.");
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            if (!isTempFile && IsForbiddenReparsePoint(savePath))
+                throw new InvalidOperationException("output_path became a symlink, junction, or forbidden reparse point before write.");
 
-        File.WriteAllBytes(savePath, encodedBytes);
+            File.WriteAllBytes(savePath, encodedBytes);
 
-        if (isTempFile && Interlocked.Increment(ref _saveCounter) % 10 == 0)
-        {
-            PruneTempFiles(TempDir, DefaultMaxRetainedTempFiles);
+            if (isTempFile && Interlocked.Increment(ref _saveCounter) % 10 == 0)
+            {
+                PruneTempFiles(TempDir, DefaultMaxRetainedTempFiles);
+            }
         }
 
         var cached = new CachedScreenshot
         {
             Id = ssId,
             WindowId = windowId,
-            FilePath = savePath,
+            FilePath = shouldWriteDisk ? savePath : null,
+            PendingFilePath = shouldWriteDisk ? null : savePath,
+            EncodedBytes = shouldWriteDisk ? null : encodedBytes,
+            MimeType = mimeType,
             OriginX = originX,
             OriginY = originY,
             WindowOriginX = windowOriginX,
@@ -2457,7 +2464,7 @@ public sealed class ScreenCapture : IDisposable
         {
             Id = ssId,
             WindowId = windowId,
-            Path = savePath.Replace('\\', '/'),
+            Path = shouldWriteDisk ? savePath.Replace('\\', '/') : "",
             Width = bmp.Width,
             Height = bmp.Height,
             PhysicalWidth = physW,
@@ -2793,6 +2800,41 @@ public sealed class ScreenCapture : IDisposable
         }
 
         return new BlankAnalysis(allTransparent, allBlack, uniform);
+    }
+
+    internal static BgraFrame CropBgraFrame(BgraFrame src, Rectangle rect)
+    {
+        int x = Math.Clamp(rect.X, 0, Math.Max(0, src.Width - 1));
+        int y = Math.Clamp(rect.Y, 0, Math.Max(0, src.Height - 1));
+        int w = Math.Clamp(rect.Width, 1, src.Width - x);
+        int h = Math.Clamp(rect.Height, 1, src.Height - y);
+
+        if (x == 0 && y == 0 && w == src.Width && h == src.Height)
+            return src;
+
+        int dstStride = checked(w * 4);
+        byte[] dstPixels = new byte[checked(dstStride * h)];
+        for (int row = 0; row < h; row++)
+        {
+            System.Buffer.BlockCopy(src.Pixels, (y + row) * src.Stride + x * 4, dstPixels, row * dstStride, dstStride);
+        }
+        return new BgraFrame(w, h, dstPixels, dstStride);
+    }
+
+    internal static BlankAnalysis AnalyzeBgraFrameBlank(BgraFrame frame)
+    {
+        if (frame.Width <= 0 || frame.Height <= 0)
+            return new BlankAnalysis(true, true, true);
+
+        var handle = GCHandle.Alloc(frame.Pixels, GCHandleType.Pinned);
+        try
+        {
+            return AnalyzeRawBgraBuffer(handle.AddrOfPinnedObject(), frame.Width, frame.Height, frame.Stride);
+        }
+        finally
+        {
+            handle.Free();
+        }
     }
 
     internal static BlankAnalysis AnalyzeBitmapBlank(Bitmap bmp)

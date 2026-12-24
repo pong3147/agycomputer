@@ -105,7 +105,7 @@ public class McpServerIntegrationTests
 
         await mcp.SendLineAsync("""{"jsonrpc":"2.0","method":"notifications/initialized"}""");
 
-        // 2. tools/list: 22 tools, compact schema, annotations, computer_release_all_inputs + full computer_sequence step schema
+        // 2. tools/list: 22 tools, compact schema, annotations, <=64-char namespaced MCP names, computer_release_inputs + full computer_sequence step schema
         await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":2,"method":"tools/list"}""");
         var toolsResp = await mcp.ReadJsonLineAsync();
         var tools = toolsResp["result"]?["tools"]?.AsArray();
@@ -124,6 +124,9 @@ public class McpServerIntegrationTests
         {
             var toolObj = toolNode!.AsObject();
             string name = toolObj["name"]!.GetValue<string>();
+            string namespacedName = $"mcp_computer-use_computer-use-desktop_{name}";
+            Assert.True(namespacedName.Length <= 64,
+                $"Namespaced MCP tool name '{namespacedName}' is {namespacedName.Length} chars (limit 64).");
             var ann = toolObj["annotations"]?.AsObject();
             Assert.True(ann != null, $"Tool '{name}' is missing MCP annotations.");
             Assert.True(ann!.ContainsKey("readOnlyHint"), $"Tool '{name}' missing readOnlyHint.");
@@ -134,9 +137,9 @@ public class McpServerIntegrationTests
         }
 
         var toolNames = tools.Select(t => t?["name"]?.GetValue<string>() ?? "").ToHashSet(StringComparer.Ordinal);
-        Assert.Contains("computer_release_all_inputs", toolNames);
+        Assert.Contains("computer_release_inputs", toolNames);
 
-        var releaseTool = tools.First(t => t?["name"]?.GetValue<string>() == "computer_release_all_inputs")!.AsObject();
+        var releaseTool = tools.First(t => t?["name"]?.GetValue<string>() == "computer_release_inputs")!.AsObject();
         Assert.NotNull(releaseTool["inputSchema"]?["properties"]?["release_common_modifiers"]);
 
         var getWinState = tools.First(t => t?["name"]?.GetValue<string>() == "computer_get_window_state")!.AsObject();
@@ -209,8 +212,8 @@ public class McpServerIntegrationTests
         Assert.Contains("cancelled", cancelResp["result"]?["content"]?[0]?["text"]?.GetValue<string>() ?? "", StringComparison.OrdinalIgnoreCase);
         Assert.True(cancelSw.ElapsedMilliseconds < 2500, $"Cancel took too long: {cancelSw.ElapsedMilliseconds}ms");
 
-        // 6. computer_release_all_inputs succeeds via MCP
-        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"computer_release_all_inputs","arguments":{"release_common_modifiers":false}}}""");
+        // 6. computer_release_inputs succeeds via MCP
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"computer_release_inputs","arguments":{"release_common_modifiers":false}}}""");
         var relResp = await mcp.ReadJsonLineAsync(5000);
         Assert.Equal(25, relResp["id"]?.GetValue<int>());
         Assert.False(relResp["result"]?["isError"]?.GetValue<bool>());
@@ -255,7 +258,7 @@ public class McpServerIntegrationTests
         Assert.Equal(61, barrier["id"]?.GetValue<int>());
 
         var sw = Stopwatch.StartNew();
-        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":62,"method":"tools/call","params":{"name":"computer_release_all_inputs","arguments":{"release_common_modifiers":false}}}""");
+        await mcp.SendLineAsync("""{"jsonrpc":"2.0","id":62,"method":"tools/call","params":{"name":"computer_release_inputs","arguments":{"release_common_modifiers":false}}}""");
 
         // Response order between cancelled id=60 and emergency id=62 can vary under async scheduling.
         var r1 = await mcp.ReadJsonLineAsync(2500);
@@ -269,14 +272,14 @@ public class McpServerIntegrationTests
             [r2["id"]!.GetValue<int>()] = r2
         };
 
-        Assert.True(byId.TryGetValue(62, out var relResp), "Missing response for computer_release_all_inputs (id=62).");
+        Assert.True(byId.TryGetValue(62, out var relResp), "Missing response for computer_release_inputs (id=62).");
         Assert.True(byId.TryGetValue(60, out var waitResp), "Missing response for cancelled computer_wait (id=60).");
 
         Assert.False(relResp!["result"]?["isError"]?.GetValue<bool>());
         var relPayload = JsonNode.Parse(relResp["result"]?["content"]?[0]?["text"]?.GetValue<string>() ?? "{}")!.AsObject();
         Assert.Equal("ok", relPayload["status"]?.GetValue<string>());
         Assert.True((relPayload["cancelledActiveRequests"]?.GetValue<int>() ?? 0) >= 1,
-            "Expected computer_release_all_inputs to cancel at least 1 active request.");
+            "Expected computer_release_inputs to cancel at least 1 active request.");
 
         Assert.True(waitResp!["result"]?["isError"]?.GetValue<bool>());
         Assert.Contains("cancelled", waitResp["result"]?["content"]?[0]?["text"]?.GetValue<string>() ?? "", StringComparison.OrdinalIgnoreCase);

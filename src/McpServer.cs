@@ -67,7 +67,7 @@ public sealed class McpServer : IDisposable
         "computer_drag",
         "computer_secondary_action",
         "computer_sequence",
-        "computer_release_all_inputs",
+        "computer_release_inputs",
         "computer_js",
         "computer_js_reset",
         "computer_screenshot",
@@ -462,7 +462,7 @@ public sealed class McpServer : IDisposable
             }
           },
           {
-            "name": "computer_release_all_inputs",
+            "name": "computer_release_inputs",
             "description": "Emergency recovery: immediately cancels active requests and releases all tracked held keys and mouse buttons without waiting on the tool lock.",
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
             "inputSchema": {
@@ -739,7 +739,8 @@ public sealed class McpServer : IDisposable
                     return;
                 }
 
-                if (!KnownToolNames.Contains(toolName))
+                bool isReleaseInputsAlias = string.Equals(toolName, "computer_release_all_inputs", StringComparison.Ordinal);
+                if (!KnownToolNames.Contains(toolName) && !isReleaseInputsAlias)
                 {
                     if (hasId)
                         await WriteErrorResponseAsync(id, -32602, $"Unknown tool: {toolName}").ConfigureAwait(false);
@@ -758,7 +759,7 @@ public sealed class McpServer : IDisposable
                         JsonArray content;
                         bool isError;
 
-                        if (string.Equals(toolName, "computer_release_all_inputs", StringComparison.Ordinal))
+                        if (string.Equals(toolName, "computer_release_inputs", StringComparison.Ordinal) || isReleaseInputsAlias)
                         {
                             // Emergency fast-path: cancel all other active requests first, briefly wait up to 300ms
                             // for _toolLock to drain so cancelled input loops can unwind cleanly, then release inputs regardless.

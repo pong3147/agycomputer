@@ -1048,6 +1048,31 @@ public sealed class JsReplHost : IDisposable
             return knownPath;
         }
 
+        // 4. Lazy materialization for in-memory (persistToDisk: false) captures when emitImage() is actually called.
+        if (registered.EncodedBytes != null && registered.EncodedBytes.Length > 0 && IsBareScreenshotId(registered.Id))
+        {
+            try
+            {
+                string ext = string.Equals(registered.MimeType, "image/jpeg", StringComparison.OrdinalIgnoreCase) ? ".jpg" : ".png";
+                string candidate = !string.IsNullOrWhiteSpace(registered.PendingFilePath) &&
+                                   !IsUncOrDevicePath(registered.PendingFilePath)
+                    ? Path.GetFullPath(registered.PendingFilePath)
+                    : Path.Combine(allowedTempDirPrefix, registered.Id + ext);
+                if (candidate.StartsWith(allowedTempDirPrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    string? dir = Path.GetDirectoryName(candidate);
+                    if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                    File.WriteAllBytes(candidate, registered.EncodedBytes);
+                    registered.FilePath = candidate;
+                    registered.PendingFilePath = null;
+                    registered.EncodedBytes = null;
+                    insideTempDir = true;
+                    return candidate;
+                }
+            }
+            catch { }
+        }
+
         return null;
     }
 
@@ -1359,7 +1384,8 @@ public sealed class JsReplHost : IDisposable
                     ct: ct,
                     ocrLanguage: Str(args, "ocr_lang"),
                     includeBounds: Bool(args, "include_bounds", false),
-                    cropRegion: ParsePixelRect(args, "region")).ConfigureAwait(false);
+                    cropRegion: ParsePixelRect(args, "region"),
+                    persistToDisk: Bool(args, "emit", false)).ConfigureAwait(false);
                 RecordScreenshots(stateRes.Screenshots);
                 return stateRes;
             }
@@ -1379,7 +1405,8 @@ public sealed class JsReplHost : IDisposable
                     format: Str(args, "format"),
                     quality: Int(args, "quality", 85),
                     ct: ct,
-                    ocrLanguage: Str(args, "ocr_lang")).ConfigureAwait(false);
+                    ocrLanguage: Str(args, "ocr_lang"),
+                    persistToDisk: Bool(args, "emit", false)).ConfigureAwait(false);
                 RecordScreenshotInfo(regionRes.Screenshot);
                 return regionRes;
             }

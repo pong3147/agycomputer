@@ -388,7 +388,8 @@ public sealed class ComputerUseService : IDisposable
         CancellationToken ct = default,
         string? ocrLanguage = null,
         bool includeBounds = false,
-        PixelRect? cropRegion = null)
+        PixelRect? cropRegion = null,
+        bool persistToDisk = true)
     {
         ct.ThrowIfCancellationRequested();
         State.PruneClosedWindows();
@@ -440,7 +441,63 @@ public sealed class ComputerUseService : IDisposable
         {
             AccessibilityInfo? a11yInfo = null;
             bool uiaCaptured = includeText || annotate;
-            if (uiaCaptured)
+            var screenshots = new List<ScreenshotInfo>();
+            var cachedShots = new List<CachedScreenshot>();
+            bool runParallelUiaAndCapture = uiaCaptured && includeScreenshot && !win.IsMinimized && !annotate;
+
+            if (runParallelUiaAndCapture)
+            {
+                var uiaTask = Task.Run(
+                    () => Uia.CaptureWindowAccessibility(win, Math.Clamp(maxElements, 20, 1000), ct: ct, includeBounds: includeBounds),
+                    ct);
+                var captureTask = Capture.CaptureWindowAsync(
+                    win, State, maxWidth: maxWidth, zIndex: 0, isPopup: false,
+                    annotateElements: null, outputPath: null, preferWgc: preferWgc,
+                    format: format, quality: quality, preserveLosslessForOcr: includeOcr,
+                    ct: ct, screenCurtainActive: curtain != null, allowOccludedScreenFallback: false,
+                    cropRegion: cropRegion, persistToDisk: persistToDisk);
+
+                try
+                {
+                    await Task.WhenAll(uiaTask, captureTask).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Ensure any UIA COM elements produced before a sibling failure are attached to obs so finally releases them.
+                    if (uiaTask.IsCompletedSuccessfully)
+                    {
+                        obs.Elements = uiaTask.Result.Item2;
+                        obs.ElementsCapturedAtUtc = obs.CapturedAtUtc;
+                    }
+                    throw;
+                }
+
+                var (info, elemMap) = uiaTask.Result;
+                obs.Elements = elemMap;
+                obs.ElementsCapturedAtUtc = obs.CapturedAtUtc;
+                if (includeText)
+                    a11yInfo = info;
+
+                var (mainShot, mainCached) = captureTask.Result;
+                if (mainShot != null && mainCached != null)
+                {
+                    screenshots.Add(mainShot);
+                    cachedShots.Add(mainCached);
+                    obs.ScreenshotIds.Add(mainShot.Id);
+                    if (mainShot.Warnings != null)
+                    {
+                        foreach (var w in mainShot.Warnings) AddUniqueWarning(warnings, w);
+                    }
+                }
+                else
+                {
+                    if (!string.IsNullOrWhiteSpace(Capture.LastCaptureWarning))
+                        AddUniqueWarning(warnings, Capture.LastCaptureWarning);
+                    else
+                        AddUniqueWarning(warnings, $"Failed to capture screenshot for window {win.Id}.");
+                }
+            }
+            else if (uiaCaptured)
             {
                 var (info, elemMap) = await Task.Run(
                     () => Uia.CaptureWindowAccessibility(win, Math.Clamp(maxElements, 20, 1000), ct: ct, includeBounds: includeBounds),
@@ -450,9 +507,6 @@ public sealed class ComputerUseService : IDisposable
                 if (includeText)
                     a11yInfo = info;
             }
-
-            var screenshots = new List<ScreenshotInfo>();
-            var cachedShots = new List<CachedScreenshot>();
 
             if (includeScreenshot)
             {
@@ -464,30 +518,33 @@ public sealed class ComputerUseService : IDisposable
                 }
                 else
                 {
-                    var annotateList = annotate ? obs.Elements.Values.ToList() : null;
-                    var (mainShot, mainCached) = await Capture.CaptureWindowAsync(
-                        win, State, maxWidth: maxWidth, zIndex: 0, isPopup: false,
-                        annotateElements: annotateList, outputPath: null, preferWgc: preferWgc,
-                        format: format, quality: quality, preserveLosslessForOcr: includeOcr,
-                        ct: ct, screenCurtainActive: curtain != null, allowOccludedScreenFallback: false,
-                        cropRegion: cropRegion).ConfigureAwait(false);
+                    if (!runParallelUiaAndCapture)
+                    {
+                        var annotateList = annotate ? obs.Elements.Values.ToList() : null;
+                        var (mainShot, mainCached) = await Capture.CaptureWindowAsync(
+                            win, State, maxWidth: maxWidth, zIndex: 0, isPopup: false,
+                            annotateElements: annotateList, outputPath: null, preferWgc: preferWgc,
+                            format: format, quality: quality, preserveLosslessForOcr: includeOcr,
+                            ct: ct, screenCurtainActive: curtain != null, allowOccludedScreenFallback: false,
+                            cropRegion: cropRegion, persistToDisk: persistToDisk).ConfigureAwait(false);
 
-                    if (mainShot != null && mainCached != null)
-                    {
-                        screenshots.Add(mainShot);
-                        cachedShots.Add(mainCached);
-                        obs.ScreenshotIds.Add(mainShot.Id);
-                        if (mainShot.Warnings != null)
+                        if (mainShot != null && mainCached != null)
                         {
-                            foreach (var w in mainShot.Warnings) AddUniqueWarning(warnings, w);
+                            screenshots.Add(mainShot);
+                            cachedShots.Add(mainCached);
+                            obs.ScreenshotIds.Add(mainShot.Id);
+                            if (mainShot.Warnings != null)
+                            {
+                                foreach (var w in mainShot.Warnings) AddUniqueWarning(warnings, w);
+                            }
                         }
-                    }
-                    else
-                    {
-                        if (!string.IsNullOrWhiteSpace(Capture.LastCaptureWarning))
-                            AddUniqueWarning(warnings, Capture.LastCaptureWarning);
                         else
-                            AddUniqueWarning(warnings, $"Failed to capture screenshot for window {win.Id}.");
+                        {
+                            if (!string.IsNullOrWhiteSpace(Capture.LastCaptureWarning))
+                                AddUniqueWarning(warnings, Capture.LastCaptureWarning);
+                            else
+                                AddUniqueWarning(warnings, $"Failed to capture screenshot for window {win.Id}.");
+                        }
                     }
 
                     if (includePopups)
@@ -503,7 +560,8 @@ public sealed class ComputerUseService : IDisposable
                                 p, State, maxWidth: maxWidth, zIndex: z++, isPopup: true,
                                 annotateElements: null, outputPath: null, preferWgc: popupPreferWgc,
                                 format: format, quality: quality, preserveLosslessForOcr: false,
-                                ct: ct, screenCurtainActive: curtain != null, allowOccludedScreenFallback: false).ConfigureAwait(false);
+                                ct: ct, screenCurtainActive: curtain != null, allowOccludedScreenFallback: false,
+                                persistToDisk: persistToDisk).ConfigureAwait(false);
                             if (popShot != null && popCached != null)
                             {
                                 screenshots.Add(popShot);
@@ -587,7 +645,8 @@ public sealed class ComputerUseService : IDisposable
         string? format = null,
         int quality = 85,
         CancellationToken ct = default,
-        string? ocrLanguage = null)
+        string? ocrLanguage = null,
+        bool persistToDisk = true)
     {
         ct.ThrowIfCancellationRequested();
         bool locked = Windows.IsDesktopLocked();
@@ -604,7 +663,8 @@ public sealed class ComputerUseService : IDisposable
         var result = await Capture.CaptureRegionAsync(
             win, State, region, x, y, width, height, zoom, includeOcr, preferWgc, format, quality,
             ct: ct, ocrLanguage: ocrLanguage, isOccluded: null,
-            screenCurtainActive: curtain != null, allowOccludedScreenFallback: false).ConfigureAwait(false);
+            screenCurtainActive: curtain != null, allowOccludedScreenFallback: false,
+            persistToDisk: persistToDisk).ConfigureAwait(false);
 
         result.ScreenCurtain ??= curtain;
         result.ScreenCurtainActive = result.ScreenCurtainActive || curtain != null;

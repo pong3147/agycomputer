@@ -514,4 +514,100 @@ public class PerformanceAndConditionTests
             Assert.Equal($"#{basePx.Colors[i]:X6}", basePx.HexColors[i]);
         }
     }
+
+    [Fact]
+    public void CropBgraFrameAndAnalyzeBgraFrameBlankMatchExpectedPixels()
+    {
+        int w = 8, h = 6;
+        byte[] px = new byte[w * h * 4];
+        for (int y = 0; y < h; y++)
+        {
+            for (int x = 0; x < w; x++)
+            {
+                int off = (y * w + x) * 4;
+                px[off] = (byte)(x * 20);
+                px[off + 1] = (byte)(y * 30);
+                px[off + 2] = (byte)((x + y) * 15);
+                px[off + 3] = 255;
+            }
+        }
+        var full = new BgraFrame(w, h, px);
+        var cropped = ScreenCapture.CropBgraFrame(full, new System.Drawing.Rectangle(2, 1, 4, 3));
+        Assert.Equal(4, cropped.Width);
+        Assert.Equal(3, cropped.Height);
+        Assert.Equal(full.ReadPixelRgb(2, 1), cropped.ReadPixelRgb(0, 0));
+        Assert.Equal(full.ReadPixelRgb(5, 3), cropped.ReadPixelRgb(3, 2));
+
+        var analysis = ScreenCapture.AnalyzeBgraFrameBlank(cropped);
+        Assert.False(analysis.IsAllTransparent);
+        Assert.False(analysis.IsUniformColor);
+
+        var blank = new BgraFrame(4, 4, new byte[4 * 4 * 4]);
+        var blankAnalysis = ScreenCapture.AnalyzeBgraFrameBlank(blank);
+        Assert.True(blankAnalysis.IsAllTransparent);
+    }
+
+    [Fact]
+    public void DetectScreenCurtainCacheReturnsConsistentResultAndInvalidatesCleanly()
+    {
+        var wm = new WindowManager();
+        var first = wm.DetectScreenCurtain(0);
+        var second = wm.DetectScreenCurtain(0);
+        Assert.Equal(first?.Active, second?.Active);
+        Assert.Equal(first?.Provider, second?.Provider);
+
+        wm.InvalidateScreenCurtainCache();
+        var third = wm.DetectScreenCurtain(0);
+        Assert.Equal(first?.Active, third?.Active);
+    }
+
+    [Fact]
+    public async Task JsReplEmitImageMaterializesInMemoryDeferredScreenshot()
+    {
+        using var svc = new ComputerUseService();
+        using var repl = new JsReplHost(svc);
+
+        // Register a synthetic deferred (persistToDisk: false) JPEG screenshot in memory only.
+        byte[] jpegBytes;
+        using (var bmp = new System.Drawing.Bitmap(16, 16, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+        {
+            using (var g = System.Drawing.Graphics.FromImage(bmp))
+                g.Clear(System.Drawing.Color.SteelBlue);
+            using var ms = new MemoryStream();
+            bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Jpeg);
+            jpegBytes = ms.ToArray();
+        }
+
+        string ssId = svc.State.NextScreenshotId();
+        string pendingPath = Path.Combine(ScreenCapture.TempDir, $"{ssId}.jpg");
+        Assert.False(File.Exists(pendingPath));
+
+        svc.State.RegisterScreenshot(new CachedScreenshot
+        {
+            Id = ssId,
+            WindowId = 0,
+            FilePath = null,
+            PendingFilePath = pendingPath,
+            EncodedBytes = jpegBytes,
+            MimeType = "image/jpeg",
+            PhysicalWidth = 16,
+            PhysicalHeight = 16,
+            WindowWidth = 16,
+            WindowHeight = 16,
+            ImageWidth = 16,
+            ImageHeight = 16
+        });
+
+        try
+        {
+            var eval = await repl.EvalAsync($"emitImage('{ssId}'); return 'emitted';");
+            Assert.True(eval.Ok, eval.Error);
+            Assert.Single(eval.ImagePaths);
+            Assert.True(File.Exists(eval.ImagePaths[0]));
+        }
+        finally
+        {
+            try { if (File.Exists(pendingPath)) File.Delete(pendingPath); } catch { }
+        }
+    }
 }

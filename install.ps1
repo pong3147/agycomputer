@@ -537,6 +537,19 @@ try {
     } elseif ($serverEntry.Contains("env")) {
         $serverEntry.Remove("env")
     }
+
+    # Ensure frequently used tools default to eager loading while preserving any user-customized tools settings.
+    $toolsEntry = [ordered]@{}
+    if ($serverEntry.Contains("tools") -and $null -ne $serverEntry["tools"]) {
+        $toolsEntry = ConvertTo-OrderedHashtable $serverEntry["tools"]
+    }
+    foreach ($eagerTool in @("computer_js", "computer_get_window_state", "computer_wait")) {
+        if (-not $toolsEntry.Contains($eagerTool) -or $null -eq $toolsEntry[$eagerTool]) {
+            $toolsEntry[$eagerTool] = [ordered]@{ "eager" = $true }
+        }
+    }
+    $serverEntry["tools"] = $toolsEntry
+
     $existingMcpServers["computer-use-desktop"] = $serverEntry
     $mcpConfigObj["mcpServers"] = $existingMcpServers
     $mcpConfigJson = $mcpConfigObj | ConvertTo-Json -Depth 10
